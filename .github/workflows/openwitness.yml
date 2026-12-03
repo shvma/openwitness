@@ -68,6 +68,7 @@ jobs:
             --require-hashes -r scripts/python-build-requirements.txt
           "${RUNNER_TEMP}/ow-sdk-env/bin/python" -m pip install --no-build-isolation --no-deps ./sdk/python
           OPENWITNESS_TEST_BIN_DIR="$PWD/target/debug" \
+            OPENWITNESS_TEST_FIXTURES_DIR="${RUNNER_TEMP}" \
             "${RUNNER_TEMP}/ow-sdk-env/bin/python" -B -m unittest discover -s sdk/python/tests -v
       - name: Validate release tooling and source export
         run: |

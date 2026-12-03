@@ -38,14 +38,26 @@ class LiveGateTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.output = Path(cls.enter_context())
-        for script, label in (
-            ("demo.py", "single"), ("suite-demo.py", "suite"), ("provenance-demo.py", "provenance"),
+        cls.fixtures = {}
+        qualified = os.environ.get("OPENWITNESS_TEST_FIXTURES_DIR")
+        for script, label, directory in (
+            ("demo.py", "single", "ow-demo"),
+            ("suite-demo.py", "suite", "ow-suite"),
+            ("provenance-demo.py", "provenance", "ow-provenance"),
         ):
-            subprocess.run(
-                [sys.executable, "-B", str(PROJECT / "scripts" / script),
-                 "--bin-dir", BIN_DIR, "--output", str(cls.output / label)],
-                check=True, capture_output=True, text=True, timeout=60,
-            )
+            if qualified:
+                # The qualification job already ran the demos with these binaries.
+                fixture = Path(qualified) / directory
+                if not fixture.is_dir():
+                    raise ValueError(f"qualified SDK fixture is missing: {fixture}")
+            else:
+                fixture = cls.output / label
+                subprocess.run(
+                    [sys.executable, "-B", str(PROJECT / "scripts" / script),
+                     "--bin-dir", BIN_DIR, "--output", str(fixture)],
+                    check=True, capture_output=True, text=True, timeout=60,
+                )
+            cls.fixtures[label] = fixture
 
     @classmethod
     def enter_context(cls):
@@ -56,7 +68,7 @@ class LiveGateTest(unittest.TestCase):
     def gate(self, mode):
         # Reuse the project's gate readiness and teardown helpers for real loopback transport.
         real_gate = fixture_module("suite-demo").gate
-        return real_gate(Path(BIN_DIR) / "openwitness", self.output / mode / "consumer" / "catalog.json")
+        return real_gate(Path(BIN_DIR) / "openwitness", self.fixtures[mode] / "consumer" / "catalog.json")
 
     def test_single_allow_deny_review_and_revision_pin(self):
         with self.gate("single") as (_, origin):
@@ -65,7 +77,7 @@ class LiveGateTest(unittest.TestCase):
             revision = diagnostic.readiness()
             client = Client(origin, expected_catalog_sha256=revision)
             for label, status in (("baseline", DecisionStatus.ALLOW), ("candidate", DecisionStatus.DENY)):
-                release = self.output / "single" / "publisher" / f"release-{label}"
+                release = self.fixtures["single"] / "publisher" / f"release-{label}"
                 subject = Subject(NAME, load(release / "capture.json")["artifact_sha256"])
                 attestation = load(release / "attestation.json")
                 decision = client.admit(subject, attestation)
@@ -89,7 +101,7 @@ class LiveGateTest(unittest.TestCase):
                 ("partial", "baseline", DecisionStatus.REVIEW),
             ):
                 with self.subTest(name=name):
-                    trial = self.output / "suite"
+                    trial = self.fixtures["suite"]
                     digest = load(trial / "publisher" / evidence / "acl" / "capture.json")["artifact_sha256"]
                     items = load(trial / "consumer" / f"{name}.attestations.json")["attestations"]
                     result = client.admit_suite(Subject(NAME, digest), items)
@@ -97,7 +109,7 @@ class LiveGateTest(unittest.TestCase):
                     self.assertEqual(result.coverage.missing, 1 if name == "partial" else 0)
 
     def test_submit_checkpoint_to_live_receiver(self):
-        trial = self.output / "provenance"
+        trial = self.fixtures["provenance"]
         signed = trial / "baseline"
         verified = load(signed / "verified-journal.json")
         store = self.output / "sdk-checkpoints"
