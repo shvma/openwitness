@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -25,6 +25,6 @@ serde_json = "=1.0.154"
 serde_json_canonicalizer = "=0.4.1"
 sha2 = "=0.11.1"
 anyhow = "=1.0.104"
-# Только для сенсора (linux). libbpf-rs 0.27.2 — 2026-09-25; libc 0.2.191 — 2026-10-16.
+# libbpf-rs используется сенсором Linux. libc также используется платформой на Unix.
 libbpf-rs = "=0.27.2"
 libc = "=0.2.191"

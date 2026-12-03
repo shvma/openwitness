@@ -14,7 +14,8 @@ use tokio::time::timeout;
 use crate::budget::JsonBudget;
 
 pub const MAX_JSON_BYTES: usize = 1_048_576;
-const PROTOCOL_VERSION: &str = "2025-11-25";
+const LEGACY_VERSION: &str = "2025-11-25";
+const STATELESS_VERSION: &str = "2026-07-28";
 const MAX_PAGES: usize = 100;
 const MAX_TOOL_LIST_BYTES: usize = 4 * 1_048_576;
 const MAX_TOOL_DEFINITIONS: usize = 512;
@@ -22,6 +23,30 @@ const MAX_TOOL_SCHEMA_BYTES: usize = 64 * 1024;
 const MAX_REGEX_BYTES: usize = 512 * 1024;
 const MAX_SIDE_MESSAGES: usize = 100;
 pub const SCHEMA_VALIDATION_PROFILE: &str = "openwitness.mcp-schema/offline-v1";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Protocol {
+    #[default]
+    Legacy,
+    Stateless,
+}
+
+impl Protocol {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            LEGACY_VERSION => Ok(Self::Legacy),
+            STATELESS_VERSION => Ok(Self::Stateless),
+            _ => bail!("MCP protocol must be {LEGACY_VERSION} or {STATELESS_VERSION}"),
+        }
+    }
+
+    pub const fn version(self) -> &'static str {
+        match self {
+            Self::Legacy => LEGACY_VERSION,
+            Self::Stateless => STATELESS_VERSION,
+        }
+    }
+}
 
 pub enum Response {
     Result(Value),
@@ -40,19 +65,32 @@ impl Response {
 pub struct ToolSchemas {
     input: Validator,
     output: Option<Validator>,
+    protocol: Protocol,
 }
 
 impl ToolSchemas {
-    pub fn compile(catalog: &BTreeMap<String, Value>) -> Result<BTreeMap<String, Self>> {
+    pub fn compile_with_protocol(
+        catalog: &BTreeMap<String, Value>,
+        protocol: Protocol,
+    ) -> Result<BTreeMap<String, Self>> {
         catalog
             .iter()
             .map(|(name, tool)| {
-                let input = compile_schema(name, "inputSchema", &tool["inputSchema"])?;
+                let input = compile_schema(name, "inputSchema", &tool["inputSchema"], true)?;
                 let output = tool
                     .get("outputSchema")
-                    .map(|schema| compile_schema(name, "outputSchema", schema))
+                    .map(|schema| {
+                        compile_schema(name, "outputSchema", schema, protocol == Protocol::Legacy)
+                    })
                     .transpose()?;
-                Ok((name.clone(), Self { input, output }))
+                Ok((
+                    name.clone(),
+                    Self {
+                        input,
+                        output,
+                        protocol,
+                    },
+                ))
             })
             .collect()
     }
@@ -62,7 +100,7 @@ impl ToolSchemas {
     }
 
     pub fn result_succeeded(&self, result: &Value) -> bool {
-        tool_result_succeeded(result)
+        tool_result_succeeded(result, self.protocol)
             && self.output.as_ref().is_none_or(|output| {
                 result
                     .get("structuredContent")
@@ -71,10 +109,14 @@ impl ToolSchemas {
     }
 }
 
-fn compile_schema(tool: &str, field: &str, schema: &Value) -> Result<Validator> {
+fn compile_schema(tool: &str, field: &str, schema: &Value, object_root: bool) -> Result<Validator> {
     ensure!(
-        schema.get("type").and_then(Value::as_str) == Some("object"),
+        !object_root || schema.get("type").and_then(Value::as_str) == Some("object"),
         "tool {tool:?}: {field} must be an object schema"
+    );
+    ensure!(
+        schema.is_object(),
+        "tool {tool:?}: {field} must be a schema object"
     );
     JsonBudget::new(MAX_TOOL_SCHEMA_BYTES, "tool schema byte budget").account(schema)?;
     let draft = match schema.get("$schema") {
@@ -110,16 +152,37 @@ fn compile_schema(tool: &str, field: &str, schema: &Value) -> Result<Validator> 
         })
 }
 
-fn tool_result_succeeded(result: &Value) -> bool {
+fn tool_result_succeeded(result: &Value, protocol: Protocol) -> bool {
     result
         .get("content")
         .and_then(Value::as_array)
         .is_some_and(|blocks| blocks.iter().all(valid_content_block))
-        && result.get("structuredContent").is_none_or(Value::is_object)
+        && (protocol == Protocol::Stateless
+            || result.get("structuredContent").is_none_or(Value::is_object))
         && result.get("_meta").is_none_or(Value::is_object)
         && result
             .get("isError")
             .is_none_or(|value| value.as_bool() == Some(false))
+}
+
+fn validate_stateless_result(method: &str, result: &Value) -> Result<()> {
+    match result.get("resultType").and_then(Value::as_str) {
+        Some("complete") => {}
+        Some("input_required") => bail!("MCP {method} requires unsupported client input"),
+        _ => bail!("MCP {method} returned an invalid stateless result type"),
+    }
+    ensure!(
+        result.get("_meta").is_none_or(Value::is_object),
+        "MCP {method} returned invalid result metadata"
+    );
+    if matches!(method, "server/discover" | "tools/list") {
+        ensure!(
+            result["ttlMs"].as_f64().is_some_and(|ttl| ttl >= 0.0)
+                && matches!(result["cacheScope"].as_str(), Some("public" | "private")),
+            "MCP {method} returned invalid cache metadata"
+        );
+    }
+    Ok(())
 }
 
 fn valid_content_block(block: &Value) -> bool {
@@ -152,16 +215,18 @@ pub struct Client {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     deadline: Duration,
+    protocol: Protocol,
     next_id: u64,
     server_request_ids: BTreeSet<String>,
 }
 
 impl Client {
-    pub fn start(
+    pub fn start_with_protocol(
         executable: &Path,
         args: &[String],
         environment: &BTreeMap<String, String>,
         deadline: Duration,
+        protocol: Protocol,
     ) -> Result<Self> {
         let mut child = Command::new(executable)
             .args(args)
@@ -180,17 +245,39 @@ impl Client {
             input,
             output,
             deadline,
+            protocol,
             next_id: 1,
             server_request_ids: BTreeSet::new(),
         })
     }
 
     pub async fn initialize(&mut self) -> Result<()> {
+        if self.protocol == Protocol::Stateless {
+            let result = self
+                .request("server/discover", json!({}))
+                .await?
+                .into_result("server/discover")?;
+            let versions = result["supportedVersions"]
+                .as_array()
+                .context("MCP discovery did not provide supported versions")?;
+            ensure!(
+                versions.iter().all(Value::is_string)
+                    && versions
+                        .iter()
+                        .any(|version| version == self.protocol.version()),
+                "MCP discovery did not advertise the configured version"
+            );
+            ensure!(
+                result["capabilities"]["tools"].is_object(),
+                "server does not advertise tool capability"
+            );
+            return Ok(());
+        }
         let result = self
             .request(
                 "initialize",
                 json!({
-                    "protocolVersion": PROTOCOL_VERSION,
+                    "protocolVersion": LEGACY_VERSION,
                     "capabilities": {},
                     "clientInfo": {"name":"openwitness","version":env!("CARGO_PKG_VERSION")}
                 }),
@@ -200,7 +287,7 @@ impl Client {
         ensure!(
             matches!(
                 result["protocolVersion"].as_str(),
-                Some(PROTOCOL_VERSION | "2025-06-18" | "2025-03-26" | "2024-11-05")
+                Some(LEGACY_VERSION | "2025-06-18" | "2025-03-26" | "2024-11-05")
             ),
             "server negotiated an unsupported MCP version"
         );
@@ -259,7 +346,21 @@ impl Client {
             .with_context(|| format!("MCP {method} timed out"))?
     }
 
-    async fn exchange(&mut self, method: &str, params: Value) -> Result<Response> {
+    async fn exchange(&mut self, method: &str, mut params: Value) -> Result<Response> {
+        if self.protocol == Protocol::Stateless {
+            let params = params
+                .as_object_mut()
+                .context("MCP request parameters must be an object")?;
+            ensure!(
+                !params.contains_key("_meta"),
+                "MCP request metadata is reserved"
+            );
+            params.insert("_meta".to_owned(), json!({
+                "io.modelcontextprotocol/protocolVersion": self.protocol.version(),
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {"name":"openwitness","version":env!("CARGO_PKG_VERSION")}
+            }));
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
@@ -283,6 +384,10 @@ impl Client {
                 );
                 if let Some(server_id) = line.get("id") {
                     ensure!(
+                        self.protocol == Protocol::Legacy,
+                        "server-initiated MCP requests are unavailable in stateless mode"
+                    );
+                    ensure!(
                         server_id.is_i64() || server_id.is_u64() || server_id.is_string(),
                         "invalid server request id"
                     );
@@ -303,7 +408,12 @@ impl Client {
             }
             ensure!(line["id"] == id, "MCP response id does not match request");
             return match (line.get("result"), line.get("error")) {
-                (Some(result), None) if result.is_object() => Ok(Response::Result(result.clone())),
+                (Some(result), None) if result.is_object() => {
+                    if self.protocol == Protocol::Stateless {
+                        validate_stateless_result(method, result)?;
+                    }
+                    Ok(Response::Result(result.clone()))
+                }
                 (None, Some(error)) if error["code"].is_i64() && error["message"].is_string() => {
                     Ok(Response::Error(error.clone()))
                 }
@@ -392,9 +502,10 @@ mod tests {
             {"type": "resource", "resource": {"uri": "fixture://text", "text": "ok"}},
             {"type": "resource", "resource": {"uri": "fixture://blob", "blob": "YQ=="}}
         ], "structuredContent": {"status": "ok"}});
-        assert!(tool_result_succeeded(&mixed));
+        assert!(tool_result_succeeded(&mixed, Protocol::Legacy));
         assert!(tool_result_succeeded(
-            &json!({"content": [], "isError": false})
+            &json!({"content": [], "isError": false}),
+            Protocol::Legacy
         ));
 
         for malformed in [
@@ -408,8 +519,54 @@ mod tests {
             json!({"content": [], "structuredContent": 0}),
             json!({"content": [], "isError": true}),
         ] {
-            assert!(!tool_result_succeeded(&malformed), "{malformed}");
+            assert!(
+                !tool_result_succeeded(&malformed, Protocol::Legacy),
+                "{malformed}"
+            );
         }
+    }
+
+    #[test]
+    fn stateless_results_require_a_complete_discriminator_and_valid_discovery_cache_fields() {
+        let valid = json!({"resultType":"complete","ttlMs":0,"cacheScope":"private"});
+        assert!(validate_stateless_result("server/discover", &valid).is_ok());
+        for invalid in [
+            json!({"resultType":"input_required","content":[]}),
+            json!({"resultType":"complete","ttlMs":-1,"cacheScope":"private"}),
+            json!({"resultType":"complete","ttlMs":0,"cacheScope":"global"}),
+            json!({"ttlMs":0,"cacheScope":"private"}),
+        ] {
+            assert!(validate_stateless_result("tools/list", &invalid).is_err());
+        }
+        assert!(validate_stateless_result("tools/call", &json!({"resultType":"complete"})).is_ok());
+        assert!(validate_stateless_result("tools/call", &json!({"resultType":"other"})).is_err());
+        assert!(
+            validate_stateless_result("tools/call", &json!({"resultType":"input_required"}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn stateless_allows_non_object_structured_results_that_match_the_output_schema() -> Result<()> {
+        let catalog = BTreeMap::from([(
+            "list".to_owned(),
+            json!({
+                "inputSchema":{"type":"object"},
+                "outputSchema":{"type":"array","items":{"type":"string"}}
+            }),
+        )]);
+        assert!(ToolSchemas::compile_with_protocol(&catalog, Protocol::Legacy).is_err());
+        let stateless = ToolSchemas::compile_with_protocol(&catalog, Protocol::Stateless)?;
+        assert!(stateless["list"].result_succeeded(&json!({
+            "resultType":"complete","content":[],"structuredContent":["value"]
+        })));
+        assert!(!stateless["list"].result_succeeded(&json!({
+            "resultType":"complete","content":[],"structuredContent":[5]
+        })));
+        assert!(!stateless["list"].result_succeeded(&json!({
+            "resultType":"complete","content":[]
+        })));
+        Ok(())
     }
 
     #[tokio::test]

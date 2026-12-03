@@ -1,7 +1,9 @@
-"""A fail-closed client for the versioned admission service."""
+"""A fail-closed client for OpenWitness admission and checkpoint reception."""
 
+from base64 import b64decode, b64encode
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from dataclasses import asdict
+from hashlib import sha256
 import http.client
 import ipaddress
 import json
@@ -17,6 +19,7 @@ from urllib.parse import urlsplit
 
 from .models import (
     Check,
+    CheckpointReceipt,
     CheckStatus,
     Decision,
     DecisionStatus,
@@ -30,6 +33,13 @@ from .models import (
 _CATALOG = "X-OpenWitness-Catalog-Sha256"
 _MAX_REQUEST_BYTES = 24 * 1024 * 1024
 _MAX_RESPONSE_BYTES = 1024 * 1024
+_MAX_CHECKPOINT_REQUEST_BYTES = 20 * 1024 * 1024
+_MAX_JOURNAL_BYTES = 16 * 1024 * 1024
+_MAX_CHECKPOINT_BYTES = 24 * 1024
+_MAX_CHECKPOINT_ENTRIES = 4096
+_CHECKPOINT_PAYLOAD = "application/vnd.openwitness.provenance-checkpoint.v1+json"
+_CHECKPOINT = "openwitness.provenance-checkpoint/v1"
+_RECEIPT = "openwitness.provenance-receiver-receipt/v1"
 _SINGLE = "openwitness.admission-decision/v1"
 _SUITE = "openwitness.suite-decision/v1"
 _HTTP_DECISIONS = {200: DecisionStatus.ALLOW, 403: DecisionStatus.DENY, 409: DecisionStatus.REVIEW}
@@ -121,6 +131,53 @@ class Client:
             raise _unavailable(status)
         return self._catalog(headers)
 
+    def submit_checkpoint(
+        self,
+        journal: str,
+        checkpoint: str,
+        *,
+        checkpoint_sha256: str,
+        run_id: str,
+        artifact_sha256: str,
+    ) -> CheckpointReceipt:
+        """Submit exact evidence text with an independently obtained checkpoint pin."""
+        if not is_sha256(checkpoint_sha256) or not is_sha256(artifact_sha256):
+            raise ValueError("checkpoint and artifact pins must be canonical SHA-256 digests")
+        if (
+            not isinstance(run_id, str) or not run_id or len(run_id) > 512
+            or run_id.strip() != run_id or re.search(r"[\x00-\x1f\x7f-\x9f]", run_id)
+        ):
+            raise ValueError("run ID must be a nonempty identifier of at most 512 UTF-8 bytes")
+        _bounded_text(run_id, 512, "run ID")
+        _bounded_text(journal, _MAX_JOURNAL_BYTES, "journal")
+        checkpoint_bytes = _bounded_text(checkpoint, _MAX_CHECKPOINT_BYTES, "checkpoint")
+        if sha256(checkpoint_bytes).hexdigest() != checkpoint_sha256:
+            raise ValueError("checkpoint text does not match the independently supplied SHA-256")
+        expected = _checkpoint_expectation(checkpoint, checkpoint_sha256, run_id, artifact_sha256)
+        request = {"journal": journal, "checkpoint": checkpoint, "checkpoint_sha256": checkpoint_sha256}
+        payload = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(payload) > _MAX_CHECKPOINT_REQUEST_BYTES:
+            raise ValueError("checkpoint submission exceeds 20 MiB")
+
+        status, headers, raw = self._exchange("POST", "/v1/checkpoints", payload, {200}, service="checkpoint")
+        if status != 200:
+            raise AdmissionUnavailable(f"checkpoint receiver returned HTTP {status}", status)
+        media = headers.get_all("Content-Type", [])
+        if len(media) != 1 or media[0].partition(";")[0].strip().lower() != "application/json":
+            raise ProtocolError("checkpoint receipt must have a single application/json content type")
+        cache_controls = headers.get_all("Cache-Control", [])
+        if len(cache_controls) != 1 or "no-store" not in {
+            directive.strip().lower() for directive in cache_controls[0].split(",")
+        }:
+            raise ProtocolError("checkpoint receipt must have a unique Cache-Control header with no-store")
+        try:
+            receipt = json.loads(raw.decode("utf-8"), object_pairs_hook=_object, parse_constant=_bad_constant)
+        except (ValueError, RecursionError):
+            raise ProtocolError("checkpoint receipt is not a valid UTF-8 JSON document") from None
+        if receipt != {"schema": _RECEIPT, **asdict(expected)} or type(receipt["entry_count"]) is not int:
+            raise ProtocolError("checkpoint receipt does not match the submitted checkpoint")
+        return expected
+
     def admit(
         self, subject: Subject, attestation: Optional[Mapping[str, Any]] = None
     ) -> Decision:
@@ -191,7 +248,8 @@ class Client:
         return value
 
     def _exchange(
-        self, method: str, path: str, payload: Optional[bytes], read_statuses: Container[int]
+        self, method: str, path: str, payload: Optional[bytes], read_statuses: Container[int],
+        *, service: str = "admission",
     ) -> Tuple[int, http.client.HTTPMessage, bytes]:
         headers = {"Accept": "application/json", "Cache-Control": "no-cache, no-store", "Connection": "close"}
         if payload is not None:
@@ -222,11 +280,14 @@ class Client:
             watchdog.start()
             connection.request(method, path, payload, headers)
             with connection.getresponse() as response:
-                raw = _read_decision(response) if response.status in read_statuses and response.status != 204 else b""
+                raw = (
+                    _read_response(response, service)
+                    if response.status in read_statuses and response.status != 204 else b""
+                )
                 _remaining(deadline)
                 return response.status, response.headers, raw
         except (OSError, http.client.HTTPException):
-            raise AdmissionUnavailable("admission service connection failed or timed out") from None
+            raise AdmissionUnavailable(f"{service} service connection failed or timed out") from None
         finally:
             if watchdog is not None:
                 watchdog.cancel()
@@ -299,24 +360,70 @@ def _abort(transport: socket.socket) -> None:
         pass
 
 
-def _read_decision(response: http.client.HTTPResponse) -> bytes:
+def _read_response(response: http.client.HTTPResponse, service: str) -> bytes:
     lengths = response.headers.get_all("Content-Length", [])
     encodings = response.headers.get_all("Transfer-Encoding", [])
     if encodings and (not response.chunked or len(encodings) != 1):
-        raise ProtocolError("admission response has unsupported transfer encoding")
+        raise ProtocolError(f"{service} response has unsupported transfer encoding")
     if len(lengths) > 1 or (
         lengths and (re.fullmatch(r"[0-9]{1,16}", lengths[0]) is None or response.chunked)
     ):
-        raise ProtocolError("admission response has ambiguous framing")
+        raise ProtocolError(f"{service} response has ambiguous framing")
     length = int(lengths[0]) if lengths else None
     if length is not None and length > _MAX_RESPONSE_BYTES:
-        raise ProtocolError("admission response exceeds 1 MiB")
+        raise ProtocolError(f"{service} response exceeds 1 MiB")
     raw = response.read(_MAX_RESPONSE_BYTES + 1)
     if len(raw) > _MAX_RESPONSE_BYTES:
-        raise ProtocolError("admission response exceeds 1 MiB")
+        raise ProtocolError(f"{service} response exceeds 1 MiB")
     if length is not None and len(raw) != length:
-        raise ProtocolError("admission response ended before its declared length")
+        raise ProtocolError(f"{service} response ended before its declared length")
     return raw
+
+
+def _bounded_text(value: str, limit: int, name: str) -> bytes:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be nonempty UTF-8 text")
+    if len(value) > limit:
+        raise ValueError(f"{name} exceeds its byte limit")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{name} must be valid UTF-8 text") from None
+    if len(encoded) > limit:
+        raise ValueError(f"{name} exceeds its byte limit")
+    return encoded
+
+
+def _checkpoint_expectation(
+    checkpoint: str, checkpoint_sha256: str, run_id: str, artifact_sha256: str,
+) -> CheckpointReceipt:
+    # The caller pins the exact envelope. The receiver verifies its signature and journal.
+    try:
+        envelope = json.loads(checkpoint, object_pairs_hook=_object, parse_constant=_bad_constant)
+        if not isinstance(envelope, dict) or envelope.get("payloadType") != _CHECKPOINT_PAYLOAD:
+            raise ValueError
+        payload_text = envelope["payload"]
+        if not isinstance(payload_text, str):
+            raise ValueError
+        encoded = payload_text.encode("ascii")
+        payload = b64decode(encoded + b"=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
+        standard = b64encode(payload)
+        url_safe = standard.translate(bytes.maketrans(b"+/", b"-_"))
+        if encoded not in (standard, standard.rstrip(b"="), url_safe, url_safe.rstrip(b"=")):
+            raise ValueError
+        value = json.loads(payload.decode("utf-8"), object_pairs_hook=_object, parse_constant=_bad_constant)
+        if not isinstance(value, dict) or value.get("schema") != _CHECKPOINT:
+            raise ValueError
+        head, policy, count = value["head_sha256"], value["policy_sha256"], value["entry_count"]
+        if not is_sha256(head) or not is_sha256(policy) or type(count) is not int or not (
+            1 <= count <= _MAX_CHECKPOINT_ENTRIES
+        ):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise ValueError("checkpoint must contain a valid provenance checkpoint payload") from None
+    if value.get("run_id") != run_id or value.get("artifact_sha256") != artifact_sha256:
+        raise ValueError("checkpoint belongs to a different run or artifact")
+    return CheckpointReceipt(run_id, artifact_sha256, checkpoint_sha256, head, policy, count)
 
 
 def _unavailable(status: int) -> AdmissionUnavailable:

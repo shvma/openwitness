@@ -15,13 +15,25 @@ ROOT = Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "scripts/install.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 from install import fetch_release
-from release import notices, pack, verify_binary_platform
+from release import notices, pack, release_notes, verify_binary_platform
 BUNDLE = {
     "bin/openwitness": b"#!/bin/sh\nprintf '%s\\n' 'openwitness 0.0.1'\n",
     "bin/ow-harness": b"#!/bin/sh\nprintf '%s\\n' 'harness help'\n",
     "LICENSE": b"example license\n",
     "THIRD_PARTY_NOTICES.txt": b"example notice\n",
 }
+
+
+class ChangelogTests(unittest.TestCase):
+    def test_selects_the_exact_release_without_neighboring_entries(self):
+        changelog = ("# Changelog\n\n## [Unreleased]\nFuture\n"
+                     "## [0.1.0] - 2026-12-03\n### Added\n\n- Signed evidence.\n"
+                     "## [0.0.1]\nPrevious\n")
+        self.assertEqual(release_notes(changelog, "0.1.0"), "### Added\n\n- Signed evidence.")
+        for invalid in ("## [0.1.1]\nOther", "## [0.1.0]\n", changelog + "## [0.1.0]\nDuplicate"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "nonempty changelog entry"):
+                    release_notes(invalid, "0.1.0")
 
 
 @unittest.skipUnless(

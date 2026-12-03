@@ -712,6 +712,52 @@ fn overall_timeout_cancels_a_run_before_it_publishes_evidence() {
     case.assert_no_evidence();
 }
 
+#[tokio::test]
+async fn overall_timeout_covers_an_observer_environment_pipe_without_eof() {
+    let case = TestCase::new("happy", "normal");
+    let mut command = case.docker_command(
+        "run",
+        &[
+            "--docker-socket",
+            "/openwitness-test/docker.sock",
+            "--docker-container-id",
+            &"a".repeat(64),
+            "--observer-env-stdin",
+            "--run-timeout-ms",
+            "100",
+            "--output",
+            "observations.json",
+            "--capture",
+            "capture.json",
+            "--transcript",
+            "transcript.json",
+        ],
+    );
+    command
+        .arg("--")
+        .arg(case.root.join("unused-launcher"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(8), child.wait()).await;
+    if waited.is_err() {
+        child.kill().await.unwrap();
+    }
+    let status = waited
+        .expect("harness waited indefinitely for stdin")
+        .unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().await.unwrap();
+    assert!(!status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("overall run timed out"));
+    case.assert_no_evidence();
+}
+
 #[test]
 fn delayed_step_snapshots_are_bound_to_the_planned_scenario() {
     let case = TestCase::new("deferred_state", "deferred_state");

@@ -179,9 +179,13 @@ class RecoverySession:
         self.record["workload_id"] = identifier
         self.store.write(self.record)
 
+class EngineMismatch(ValueError):
+    """A Docker endpoint no longer matches an existing recovery intent."""
+
+
 def check_engine(record, endpoint, engine):
     if record["endpoint"] != endpoint or engine_identity(engine) != record["engine_id"]:
-        raise ValueError("recovery journal belongs to a different Docker endpoint or engine")
+        raise EngineMismatch("recovery journal belongs to a different Docker endpoint or engine")
 
 
 def list_objects(engine, kind, *filters):

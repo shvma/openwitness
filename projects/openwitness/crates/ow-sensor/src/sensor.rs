@@ -155,6 +155,8 @@ struct Capture<W: Write> {
     written: u64,
     bytes: u64,
     before_start: u64,
+    after_stop: u64,
+    coverage_stop_ns: Option<u64>,
     unparsed: u64,
     end: Option<&'static str>,
     write_error: Option<std::io::Error>,
@@ -179,6 +181,10 @@ impl<W: Write> Capture<W> {
         };
         if r.ts_ns < start {
             self.before_start += 1;
+            return 0;
+        }
+        if self.coverage_stop_ns.is_some_and(|stop| r.ts_ns > stop) {
+            self.after_stop += 1;
             return 0;
         }
         let Some(mut item) = event::to_effect(&r) else {
@@ -269,6 +275,8 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         written: 0,
         bytes: 0,
         before_start: 0,
+        after_stop: 0,
+        coverage_stop_ns: None,
         unparsed: 0,
         end: None,
         write_error: None,
@@ -302,9 +310,10 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
             break;
         }
     }
-    // Сначала открепить: после stop новых событий нет, все записанные имеют ts < stop.
-    drop(links);
+    // Непрерывное покрытие всех классов заканчивается до первого открепления.
     let stop = monotonic_ns();
+    capture.borrow_mut().coverage_stop_ns = Some(stop);
+    drop(links);
     if capture.borrow().end.is_none() && stop >= deadline {
         capture.borrow_mut().end = Some("time_limit");
     }
@@ -320,6 +329,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     captured.writer.flush()?;
 
+    // Снимок после открепления сохраняет все потери, в том числе возможные потери в хвосте.
     let lost = map("ow_lost")?
         .lookup(&0u32.to_ne_bytes(), MapFlags::ANY)?
         .map(|v| u64::from_ne_bytes(v[..8].try_into().unwrap()))
@@ -328,6 +338,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         written,
         bytes,
         before_start,
+        after_stop,
         unparsed,
         ..
     } = *captured;
@@ -337,6 +348,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         &json!({
             "cgroup": a.cgroup, "cgroup_id": cgroup_id, "programs": CGROUP_PROGS, "exec": "tracepoint/sched/sched_process_exec",
             "events_written": written, "events_before_coverage_dropped": before_start,
+            "events_after_coverage_dropped": after_stop,
             "events_unparsed": unparsed, "ringbuf_lost": lost, "event_size": event::EVENT_SIZE,
             "capture_end": capture_end, "bytes_written": bytes,
             "max_bytes": a.max_bytes, "max_events": a.max_events, "max_seconds": a.max_seconds,
@@ -381,6 +393,8 @@ mod tests {
             written: 0,
             bytes: 0,
             before_start: 0,
+            after_stop: 0,
+            coverage_stop_ns: None,
             unparsed: 0,
             end: None,
             write_error: None,
@@ -393,6 +407,24 @@ mod tests {
         sample[8..16].copy_from_slice(&101_u64.to_le_bytes());
         sample[24..28].copy_from_slice(&4_u32.to_le_bytes());
         sample
+    }
+
+    #[test]
+    fn draining_keeps_events_through_the_shared_coverage_boundary() {
+        let args = limits();
+        let mut sample = exec_event();
+        let mut recording = capture();
+        recording.coverage_stop_ns = Some(12);
+
+        assert_eq!(recording.record(&sample, 12, u64::MAX, &args, 100), 0);
+        sample[..8].copy_from_slice(&13_u64.to_le_bytes());
+        assert_eq!(recording.record(&sample, 12, u64::MAX, &args, 100), 0);
+
+        assert_eq!(recording.written, 1);
+        assert_eq!(recording.after_stop, 1);
+        assert_eq!(recording.unparsed, 0);
+        let item: serde_json::Value = serde_json::from_slice(&recording.writer).unwrap();
+        assert_eq!(item["ts_ns"], 12);
     }
 
     #[test]

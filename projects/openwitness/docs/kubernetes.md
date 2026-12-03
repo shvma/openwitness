@@ -98,3 +98,14 @@ networkPolicy:
 Разместите Gate за доверенным TLS-прокси с сертификатом на имя его Kubernetes Service. Зарегистрируйте `ValidatingWebhookConfiguration` с `clientConfig.service` для этого прокси, путём `/v1/kubernetes/admission` и утверждённым `caBundle`. Используйте `admissionReviewVersions: [v1]`, `failurePolicy: Fail`, `sideEffects: None`, `timeoutSeconds: 5` и правило `apiGroups: [""]`, `apiVersions: [v1]`, `operations: [CREATE, UPDATE]`, `resources: [pods, pods/ephemeralcontainers]`, `scope: Namespaced`. Ограничьте `namespaceSelector` именами проверяемых namespace. Gate, прокси и системные компоненты должны находиться вне этой области.
 
 Webhook подтверждает допуск образа и полагается на доверенные API server, scheduler, node labels и runtime, который загружает запрошенный платформенный digest. Политики Pod Security, полномочия `pods/binding`, изменения команд запуска и сетевые ограничения управляются кластером. Docker-аудит nftables и автоматическая остановка нагрузки работают в отдельном локальном контроллере. Для webhook подходят свидетельства из изолированного Docker-профиля без сети. Сетевые профили Docker требуют своего контроллера исполнения. [OCI-пилот](oci-pilot.md)
+
+Если webhook отклоняет Pod по политике и возвращает HTTP 200, решение содержит UID запроса и код в `response.status.reason`. Недоступность каталога или самого API обрабатывает `failurePolicy: Fail`.
+
+| Код | Что проверить |
+| --- | --- |
+| `OpenWitnessInvalidPodProfile` | Платформу, селекторы и профиль Pod, включая все типы контейнеров. |
+| `OpenWitnessImageNotConfigured` | Точную ссылку на манифест, платформу и namespace в активном каталоге. |
+| `OpenWitnessEvidenceRejected` | Политику, актуальность, подпись, отзыв или вердикт свидетельства. |
+| `OpenWitnessVerificationBudgetExceeded` | Суммарную стоимость проверки образов Pod и число доверенных ключей. |
+
+Для расследования сверьте `X-OpenWitness-Catalog-Sha256` с ревизией развёртывания. Ответы содержат фиксированные сообщения без подробностей состава каталога или свидетельства.

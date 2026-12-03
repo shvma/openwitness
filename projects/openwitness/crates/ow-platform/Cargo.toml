@@ -17,9 +17,14 @@ ow-core = { path = "../ow-core" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle = "=2.6.1"
+zeroize = "=1.9.0"
 clap = { version = "=4.5.61", features = ["derive"] }
 tempfile = "=3.27.0"
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
-hyper = { version = "=1.12.0", features = ["http1", "server"] }
+hyper = { version = "=1.12.0", features = ["client", "http1", "server"] }
 hyper-util = { version = "=0.1.21", features = ["service", "tokio"] }
 tokio = { workspace = true, features = ["signal"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

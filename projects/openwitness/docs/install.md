@@ -4,11 +4,11 @@
 
 ## Установка с GitHub Releases
 
-Выберите доверенный публичный репозиторий OpenWitness и конкретную версию. Ниже `OWNER/REPO` обозначает выбранный репозиторий, а `0.0.1` — версию его выпуска.
+Эти команды работают для опубликованного тега. Укажите репозиторий в `OWNER/REPO` и номер выпущенной версии в `version`. Если нужный тег ещё не опубликован, [запустите пример из исходников](../README.md#первый-сквозной-прогон).
 
 ```bash
 repo=OWNER/REPO
-version=0.0.1
+version=0.1.0
 tag="openwitness-v$version"
 work="$(mktemp -d)"
 
@@ -50,8 +50,8 @@ python -m pip install --no-deps "$work/$wheel"
 Если архив и установщик уже получены в доверенной среде, сохраните SHA-256 архива из проверенного источника и передайте его явно.
 
 ```bash
-python3 scripts/install.py --version 0.0.1 \
-  --archive /path/openwitness-v0.0.1-aarch64-apple-darwin.tar.gz \
+python3 scripts/install.py --version 0.1.0 \
+  --archive /path/openwitness-v0.1.0-aarch64-apple-darwin.tar.gz \
   --sha256 "$approved_archive_sha256" \
   --prefix "$HOME/.local"
 ```

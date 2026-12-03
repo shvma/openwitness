@@ -28,7 +28,7 @@
 | [CVE-2026-125709](https://security-tracker.debian.org/tracker/CVE-2026-125709) | Буфер файлового потока `libstdc++` при ошибке записи. |
 | [CVE-2026-95619](https://security-tracker.debian.org/tracker/CVE-2026-95619) | Выравненное выделение памяти в C++ `operator new`. |
 
-Debian 13 на дату проверки по-прежнему публикует `14.2.0-19`. Для исходного пакета в Debian testing или unstable доступны исправления шести случаев, а CVE-2026-125709 в `gcc-14` остаётся открытой. Метаданные Debian сохраняют исходную версию для последующих проверок. [Пакет Debian](https://packages.debian.org/trixie/libgcc-s1) · [Debian gcc-14](https://security-tracker.debian.org/tracker/source-package/gcc-14)
+По повторной сверке 3 декабря 2026 года Debian 13 публикует `14.2.0-19`. Шесть случаев исправлены в testing. Для CVE-2026-125709 трекер теперь отмечает исправление в unstable, где опубликован `14.4.0-6`. Debian 13 по-прежнему отмечен затронутым на уровне исходного пакета. [Пакет Debian](https://packages.debian.org/trixie/libgcc-s1) · [Debian gcc-14](https://security-tracker.debian.org/tracker/source-package/gcc-14)
 
 ## glibc
 

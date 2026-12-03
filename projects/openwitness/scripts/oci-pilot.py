@@ -14,6 +14,7 @@ import tempfile
 import time
 import uuid
 from contextlib import ExitStack, nullcontext
+from functools import partial
 from pathlib import Path
 
 from oci_events import DOCKER_ACTIONS, EventStreams, WatchEvent, run_interruptible
@@ -21,7 +22,8 @@ from oci_firewall import EgressFirewall, create_nft_helper
 from oci_launch_http import serve
 from oci_network import PilotNetwork
 from oci_recovery import (
-    RecoverySession, RecoveryStore, SESSION_LABEL, check_engine, guarded_cli, mutates, recover, settle,
+    EngineMismatch, RecoverySession, RecoveryStore, SESSION_LABEL, check_engine, guarded_cli, mutates,
+    recover, settle,
 )
 from oci_services import PilotServices, read_inventory
 from oci_watch import RuntimeWatch, WatchViolation, finish_without_interruptions
@@ -142,13 +144,22 @@ class Controller:
     def event_check(self):
         return self.events.check if getattr(self, "interrupt_events", False) else None
 
+    def check_recovery_engine(self, timeout=DOCKER_TIMEOUT):
+        recovery = getattr(self, "recovery", None)
+        if recovery is not None:
+            check_engine(recovery.record, self.endpoint, partial(self.engine, timeout=timeout))
+
     def engine(self, *args, capture=False, codes=(0,), input_data=None, timeout=DOCKER_TIMEOUT):
         recovery = getattr(self, "recovery", None)
+        pass_fds = ()
+        if recovery is not None and mutates(args):
+            self.check_recovery_engine(timeout)
+            pass_fds = (recovery.fd,)
         result = run_command(
             self.docker_command(*args),
             capture=capture, codes=codes, input_data=input_data, timeout=self.command_timeout(timeout),
             interrupt=self.event_check(),
-            pass_fds=(recovery.fd,) if recovery is not None and mutates(args) else (),
+            pass_fds=pass_fds,
         )
         return result.stdout if capture else result.returncode
 
@@ -286,9 +297,7 @@ class Controller:
             status = self.admit(armed_runtime, decision)
             if status != 0:
                 return status, None, decision
-            recovery = getattr(self, "recovery", None)
-            if recovery is not None:
-                check_engine(recovery.record, self.endpoint, self.engine)
+            self.check_recovery_engine()
             self.events.allow_start()
         self.engine("container", "start", container_id, capture=True)
         if options.watch:
@@ -326,6 +335,7 @@ class Controller:
                 )
                 self.monitor_helpers[name] = identifier
                 sources.append({"service": service, "id": identifier})
+                self.check_recovery_engine()
                 self.events.start_reader(
                     self.docker_command("container", "start", "--attach", identifier),
                     "nftables", firewall.peer_id,
@@ -399,15 +409,20 @@ class Controller:
             try:
                 self.engine("container", "rm", "--force", "--volumes", container_id, capture=True, timeout=5)
                 return
+            except EngineMismatch:
+                raise
             except COMMAND_ERRORS:
                 # A failed rm may mean Docker already removed the exact container.
                 try:
+                    self.check_recovery_engine(timeout=5)
                     present = self.engine(
                         "container", "ls", "--all", "--no-trunc", "--quiet",
                         "--filter", f"id={container_id}", capture=True, timeout=5,
                     )
                     if not present.strip():
                         return
+                except EngineMismatch:
+                    raise
                 except COMMAND_ERRORS:
                     pass
                 if attempt == 2:
@@ -416,8 +431,7 @@ class Controller:
 
     def stop_supervised(self, container_id):
         self.interrupt_events = False
-        if self.recovery is not None:
-            check_engine(self.recovery.record, self.endpoint, self.engine)
+        self.check_recovery_engine()
         self.stop_watched(container_id)
 
     def confirm_workload_exit(self, container_id, started_at):

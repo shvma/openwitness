@@ -23,6 +23,9 @@ defaults:
     working-directory: projects/openwitness
 
 jobs:
+  qualification:
+    uses: ./.github/workflows/openwitness.yml
+
   bundles:
     strategy:
       fail-fast: false
@@ -90,6 +93,7 @@ jobs:
             --require-hashes -r scripts/python-build-requirements.txt
           staged="$RUNNER_TEMP/openwitness-distribution"
           mkdir "$staged"
+          python3 scripts/release.py notes --tag "$GITHUB_REF_NAME" > /dev/null
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           "$build_python" -m pip wheel --no-deps --no-build-isolation --wheel-dir "$staged" ./sdk/python
           wheel="$staged/openwitness_sdk-${version}-py3-none-any.whl"
@@ -123,7 +127,7 @@ jobs:
 
   image:
     if: toJSON(github.event.repository.private) == 'false' && vars.OPENWITNESS_PUBLIC_RELEASE == 'true'
-    needs: [bundles, distribution]
+    needs: [qualification, bundles, distribution]
     strategy:
       fail-fast: false
       matrix:
@@ -183,7 +187,7 @@ jobs:
 
   draft:
     if: toJSON(github.event.repository.private) == 'false' && vars.OPENWITNESS_PUBLIC_RELEASE == 'true'
-    needs: [bundles, distribution, image]
+    needs: [qualification, bundles, distribution, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: openwitness-public-release
@@ -223,7 +227,8 @@ jobs:
           arm64="$(cat "$artifacts/gate-arm64/ow-gate-arm64")"
           [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ && "$arm64" =~ ^sha256:[0-9a-f]{64}$ && "$amd64" != "$arm64" ]]
           printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker buildx imagetools create --tag "$image:$GITHUB_REF_NAME" --metadata-file "$RUNNER_TEMP/openwitness-index.json" \
+          candidate="$image:candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker buildx imagetools create --tag "$candidate" --metadata-file "$RUNNER_TEMP/openwitness-index.json" \
             "$image@$amd64" "$image@$arm64"
           digest="$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/openwitness-index.json")"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -265,10 +270,43 @@ jobs:
           subject-name: ${{ steps.index.outputs.image }}
           subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
-      - name: Create an immutable-ready draft
+      - name: Verify the release ref, promote the checked digest, and create a draft
         env:
           GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.index.outputs.image }}
+          DIGEST: ${{ steps.index.outputs.digest }}
         run: |
+          checked_out_commit="$(git rev-parse --verify 'HEAD^{commit}')"
+          check_release_tag() {
+            local refs commit
+            refs="$(GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code origin "$GITHUB_REF" "$GITHUB_REF^{}")" || return 1
+            commit="$(awk -v ref="$GITHUB_REF" '
+              $2 == ref { direct = $1 }
+              $2 == ref "^{}" { peeled = $1 }
+              END {
+                if (direct == "") exit 1
+                print (peeled == "" ? direct : peeled)
+              }
+            ' <<< "$refs")" || return 1
+            if [[ "$commit" != "$checked_out_commit" ]]; then
+              echo "Release tag no longer points to the qualified commit" >&2
+              return 1
+            fi
+          }
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" != public ]]; then
+            echo "Release repository is no longer public" >&2
+            exit 1
+          fi
+          python3 scripts/release.py notes --tag "$GITHUB_REF_NAME" > "$RUNNER_TEMP/openwitness-release-notes.md"
+          check_release_tag || exit 1
+          release_image="$IMAGE:$GITHUB_REF_NAME"
+          docker buildx imagetools create --tag "$release_image" "$IMAGE@$DIGEST"
+          release_digest="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$release_image" | jq -er .)"
+          if [[ "$release_digest" != "$DIGEST" ]]; then
+            echo "Release image tag does not resolve to the attested digest" >&2
+            exit 1
+          fi
+          check_release_tag || exit 1
           gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/openwitness-release/* \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "OpenWitness ${GITHUB_REF_NAME#openwitness-}" \
-            --notes "Verified CLI archives, Python SDK, Helm chart, and the digest of the multi-platform Linux decision service."
+            --notes-file "$RUNNER_TEMP/openwitness-release-notes.md"

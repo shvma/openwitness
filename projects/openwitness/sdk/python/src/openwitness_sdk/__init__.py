@@ -1,4 +1,4 @@
-"""Client for the OpenWitness admission API."""
+"""Client for OpenWitness admission and checkpoint reception."""
 
 from .client import (
     AdmissionUnavailable,
@@ -7,12 +7,16 @@ from .client import (
     OpenWitnessError,
     ProtocolError,
 )
-from .models import Check, CheckStatus, Decision, DecisionStatus, Reason, Subject, SuiteCoverage, SuiteDecision
+from .models import (
+    Check, CheckpointReceipt, CheckStatus, Decision, DecisionStatus, Reason, Subject,
+    SuiteCoverage, SuiteDecision,
+)
 
 __all__ = [
     "AdmissionUnavailable",
     "CatalogMismatch",
     "Check",
+    "CheckpointReceipt",
     "CheckStatus",
     "Client",
     "Decision",

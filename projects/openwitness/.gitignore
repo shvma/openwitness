@@ -2,3 +2,4 @@ target/
 .DS_Store
 target-linux/
 *.key
+__pycache__/

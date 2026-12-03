@@ -60,3 +60,19 @@ python3 -B scripts/suite-demo.py --output /tmp/openwitness-suite
 Потребитель задаёт два независимых сценария. В первом наблюдатель проверяет приватность черновика после штатного завершения MCP-процесса, во втором проверяет метку. Базовая сборка проходит оба. Кандидат проходит ACL и отклоняется за другую метку. Скрипт также сверяет пропуски, перестановку конвертов, подстановку другой сборки и равенство решений CLI и HTTP. Каждый прогон поднимает собственный тестовый backend.
 
 На Unix этот же скрипт в одном процессе проверяет невалидное обновление каталога, отзыв ранее допущенного артефакта и восстановление предыдущей ревизии. Сводка содержит статусы допуска и готовности.
+
+## Пересчитать историческое решение
+
+Для отдельного сценария `openwitness replay` повторно проверяет архивное DSSE-свидетельство с закреплёнными хешами исторической политики и файла аттестации. Отпечаток политики можно получить через `replay fingerprint` с теми же `--contract`, `--policy` и `--requirements`. Сохраняйте оба отпечатка и момент оценки у стороны, принимающей решение.
+
+```bash
+openwitness replay evaluate --contract contract.json --policy historical.policy.json \
+  --requirements historical.requirements.json --historical-policy-sha256 "$policy_pin" \
+  --evaluated-at "$recorded_unix_time" --attestation release.dsse.json \
+  --attestation-sha256 "$attestation_pin" --subject example/draft-mcp \
+  --artifact-sha256 "$approved_artifact" --recorded-decision recorded.json \
+  --candidate-contract contract.json --candidate-policy candidate.policy.json \
+  --candidate-requirements candidate.requirements.json
+```
+
+С отчётом `--recorded-decision` пересчёт должен совпасть полностью. Три параметра политики-кандидата включают `what_if` с отличиями в статусе, причинах и проверках на том же свидетельстве и времени. Смена точных байтов контракта меняет совместимость с архивной аттестацией. Команда работает офлайн, без вызова MCP и повторного измерения. Успешный код выхода подтверждает формирование отчёта. Решения `allow`, `review` и `deny` читаются из JSON.

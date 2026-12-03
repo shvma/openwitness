@@ -54,7 +54,7 @@ impl Fixture {
                     Some(json!({
                         "protocolVersion": PROTOCOL_VERSION,
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "ow-fixture", "version": "0.0.1"}
+                        "serverInfo": {"name": "ow-fixture", "version": env!("CARGO_PKG_VERSION")}
                     }))
                 }
                 "ping" => Some(json!({})),

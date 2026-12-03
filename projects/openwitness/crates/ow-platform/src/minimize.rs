@@ -36,7 +36,8 @@ struct MinimizedCall {
     status: CallStatus,
 }
 
-fn arguments_sha256(arguments: &Value) -> Result<String> {
+/// Hash the project’s stable JSON representation of an argument value.
+pub fn arguments_sha256(arguments: &Value) -> Result<String> {
     Ok(sha256_hex(&serde_json::to_vec(arguments)?))
 }
 

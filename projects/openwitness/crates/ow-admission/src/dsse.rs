@@ -14,6 +14,15 @@ use crate::{ReasonCode, Subject, TrustPolicy, trusted_keys, valid_identifier, va
 const PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
 const STATEMENT_TYPE: &str = "https://in-toto.io/Statement/v1";
 pub const PREDICATE_TYPE: &str = "urn:openwitness:attestation:effects:v1";
+pub const PROVENANCE_EVENT_PAYLOAD_TYPE: &str =
+    "application/vnd.openwitness.provenance-event.v1+json";
+pub const PROVENANCE_CHECKPOINT_PAYLOAD_TYPE: &str =
+    "application/vnd.openwitness.provenance-checkpoint.v1+json";
+pub const DISPATCH_PERMIT_PAYLOAD_TYPE: &str =
+    "application/vnd.openwitness.dispatch-permit.v1+json";
+pub const INCIDENT_BUNDLE_PAYLOAD_TYPE: &str =
+    "application/vnd.openwitness.incident-bundle.v1+json";
+const MAX_RECORD_BODY_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SIGNATURES: usize = 16;
 const MAX_VERIFICATION_ATTEMPTS: usize = 256;
@@ -122,6 +131,114 @@ pub fn public_key_hex(private_key_hex: &str) -> Result<String> {
     Ok(hex::encode(
         signing_key(private_key_hex)?.verifying_key().as_bytes(),
     ))
+}
+
+/// Sign exact journal record bytes using a dedicated provenance payload type.
+/// The application must put the issuer in the body and validate its record schema.
+pub fn sign_record(
+    payload_type: &str,
+    body: &[u8],
+    issuer: &str,
+    private_key_hex: &str,
+) -> Result<Envelope> {
+    validate_record_payload_type(payload_type)?;
+    ensure!(valid_identifier(issuer), "invalid record issuer");
+    ensure!(
+        (1..=MAX_RECORD_BODY_BYTES).contains(&body.len()),
+        "invalid record payload length"
+    );
+    let key = signing_key(private_key_hex)?;
+    let signature = key.sign(&pae(payload_type, body));
+    Ok(Envelope {
+        payload_type: payload_type.into(),
+        payload: STANDARD.encode(body),
+        signatures: vec![EnvelopeSignature {
+            keyid: issuer.into(),
+            sig: STANDARD.encode(signature.to_bytes()),
+        }],
+    })
+}
+
+/// Decode unauthenticated record bytes so the application can select a trusted
+/// issuer key. Use only the bytes returned by verification for trust decisions.
+pub fn record_payload(envelope: &Envelope, payload_type: &str) -> Result<Vec<u8>> {
+    let (_, _, body) = record_envelope(envelope, payload_type)?;
+    Ok(body)
+}
+
+/// Verify exact record bytes using a public key selected by the relying party.
+/// The caller checks that the signed record body names the same issuer.
+pub fn verify_record(
+    envelope: &Envelope,
+    payload_type: &str,
+    issuer: &str,
+    trusted_public_key_hex: &str,
+) -> Result<Vec<u8>> {
+    let (key_hint, signature, body) = record_envelope(envelope, payload_type)?;
+    ensure!(
+        key_hint == issuer,
+        "record key hint does not match the issuer"
+    );
+    let key = record_verifying_key(trusted_public_key_hex)?;
+    key.verify_strict(&pae(payload_type, &body), &signature)
+        .context("record signature verification failed")?;
+    Ok(body)
+}
+
+/// Validate a record key and return its normalized, lowercase hex encoding so
+/// policies can compare key identities independently of the input hex case.
+pub fn record_verifying_key_hex(encoded: &str) -> Result<String> {
+    Ok(hex::encode(record_verifying_key(encoded)?.as_bytes()))
+}
+
+fn record_verifying_key(encoded: &str) -> Result<VerifyingKey> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(encoded, &mut bytes).context("invalid record public key encoding")?;
+    let key = VerifyingKey::from_bytes(&bytes).context("invalid Ed25519 record public key")?;
+    let point = key.to_edwards();
+    ensure!(
+        !key.is_weak() && point.is_torsion_free() && point.compress().to_bytes() == bytes,
+        "record public key must use a canonical prime-order encoding"
+    );
+    Ok(key)
+}
+
+fn validate_record_payload_type(payload_type: &str) -> Result<()> {
+    ensure!(
+        matches!(
+            payload_type,
+            PROVENANCE_EVENT_PAYLOAD_TYPE
+                | PROVENANCE_CHECKPOINT_PAYLOAD_TYPE
+                | DISPATCH_PERMIT_PAYLOAD_TYPE
+                | INCIDENT_BUNDLE_PAYLOAD_TYPE
+        ),
+        "unsupported record payload type"
+    );
+    Ok(())
+}
+
+fn record_envelope<'a>(
+    envelope: &'a Envelope,
+    payload_type: &str,
+) -> Result<(&'a str, Signature, Vec<u8>)> {
+    validate_record_payload_type(payload_type)?;
+    ensure!(
+        envelope.payload_type == payload_type,
+        "unexpected record payload type"
+    );
+    let [signature] = envelope.signatures.as_slice() else {
+        anyhow::bail!("record must contain exactly one signature");
+    };
+    ensure!(
+        valid_identifier(&signature.keyid),
+        "invalid record key hint"
+    );
+    let decoded_signature =
+        decode_signature(&signature.sig).context("invalid record signature encoding")?;
+    let body = decode_base64(&envelope.payload, MAX_RECORD_BODY_BYTES)
+        .filter(|value| !value.is_empty())
+        .context("invalid record payload encoding or length")?;
+    Ok((&signature.keyid, decoded_signature, body))
 }
 
 /// Issue a single-subject in-toto Statement with an Ed25519 DSSE signature.
@@ -322,6 +439,77 @@ mod tests {
             pae("http://example.com/HelloWorld", b"hello world"),
             b"DSSEv1 29 http://example.com/HelloWorld 11 hello world"
         );
+    }
+
+    #[test]
+    fn provenance_record_binds_exact_bytes_type_issuer_and_key() -> Result<()> {
+        let private = hex::encode([1; 32]);
+        let public = public_key_hex(&private)?;
+        let other_public = public_key_hex(&hex::encode([2; 32]))?;
+        let issuer = "observer";
+        let event = PROVENANCE_EVENT_PAYLOAD_TYPE;
+        let checkpoint = PROVENANCE_CHECKPOINT_PAYLOAD_TYPE;
+        let body = br#"{ "issuer": "observer", "value": 4 }"#;
+        let mut envelope = sign_record(event, body, issuer, &private)?;
+        assert_eq!(record_payload(&envelope, event)?, body);
+        assert_eq!(verify_record(&envelope, event, issuer, &public)?, body);
+        assert!(verify_record(&envelope, event, "controller", &public).is_err());
+        assert!(verify_record(&envelope, event, issuer, &other_public).is_err());
+        assert!(verify_record(&envelope, PAYLOAD_TYPE, issuer, &public).is_err());
+        assert!(sign_record(PAYLOAD_TYPE, body, issuer, &private).is_err());
+
+        envelope.payload_type = checkpoint.to_owned();
+        assert!(verify_record(&envelope, checkpoint, issuer, &public).is_err());
+        assert!(record_payload(&envelope, event).is_err());
+        envelope.payload_type = event.to_owned();
+        envelope.payload = STANDARD.encode(br#"{"issuer":"observer","value":4}"#);
+        assert!(verify_record(&envelope, event, issuer, &public).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn provenance_record_rejects_envelopes_outside_transport_limits() -> Result<()> {
+        let private = hex::encode([1; 32]);
+        let issuer = "collector";
+        let record_type = PROVENANCE_CHECKPOINT_PAYLOAD_TYPE;
+        let largest_body = vec![b' '; MAX_RECORD_BODY_BYTES];
+        let envelope = sign_record(record_type, &largest_body, issuer, &private)?;
+        assert_eq!(record_payload(&envelope, record_type)?, largest_body);
+        assert!(sign_record(record_type, &[], issuer, &private).is_err());
+        assert!(
+            sign_record(
+                record_type,
+                &[1; MAX_RECORD_BODY_BYTES + 1],
+                issuer,
+                &private
+            )
+            .is_err()
+        );
+        assert!(sign_record(record_type, b"{}", " ", &private).is_err());
+
+        let mut invalid = envelope.clone();
+        invalid.signatures.push(envelope.signatures[0].clone());
+        assert!(record_payload(&invalid, record_type).is_err());
+        invalid.signatures.clear();
+        assert!(record_payload(&invalid, record_type).is_err());
+        invalid = envelope.clone();
+        invalid.signatures[0].sig = "!".into();
+        assert!(record_payload(&invalid, record_type).is_err());
+        invalid = envelope;
+        invalid.payload = STANDARD.encode([1; MAX_RECORD_BODY_BYTES + 1]);
+        assert!(record_payload(&invalid, record_type).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn provenance_record_key_policy_normalizes_usable_keys_and_rejects_weak_ones() -> Result<()> {
+        let public = public_key_hex(&hex::encode([1; 32]))?;
+        assert_eq!(record_verifying_key_hex(&public.to_uppercase())?, public);
+        assert!(record_verifying_key_hex("123").is_err());
+        let mut identity = [0; 32];
+        identity[0] = 1;
+        assert!(record_verifying_key_hex(&hex::encode(identity)).is_err());
+        Ok(())
     }
 
     #[test]

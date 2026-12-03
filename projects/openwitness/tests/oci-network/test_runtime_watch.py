@@ -103,6 +103,45 @@ class ControllerWatchTests(unittest.TestCase):
         self.controller = pilot.Controller.__new__(pilot.Controller)
         self.controller.audit_deadline = None
 
+    def configure_recovery(self):
+        controller = self.controller
+        controller.docker = Path("/fixture/docker")
+        controller.docker_config = Path("/fixture/config")
+        controller.endpoint = "unix:///fixture.sock"
+        controller.recovery = SimpleNamespace(
+            fd=42, record={"engine_id": "original-engine", "endpoint": controller.endpoint},
+        )
+        return controller
+
+    def test_recovery_mutations_preflight_engine_and_carry_the_lock(self):
+        controller = self.configure_recovery()
+        original = SimpleNamespace(stdout=b"original-engine", returncode=0)
+        switched = SimpleNamespace(stdout=b"different-engine", returncode=0)
+        started = SimpleNamespace(stdout=TARGET.encode(), returncode=0)
+        with patch.object(pilot, "run_command", side_effect=[original, started, switched]) as run:
+            self.assertEqual(controller.engine("container", "start", TARGET, capture=True), started.stdout)
+            with self.assertRaises(pilot.EngineMismatch):
+                controller.engine("container", "rm", TARGET, capture=True)
+
+        calls = run.call_args_list
+        self.assertEqual([entry.args[0][5:7] for entry in calls], [
+            ["info", "--format"], ["container", "start"], ["info", "--format"],
+        ])
+        self.assertEqual([entry.kwargs["pass_fds"] for entry in calls], [(), (42,), ()])
+
+    def test_failed_stop_does_not_confirm_absence_on_a_different_engine(self):
+        controller = self.configure_recovery()
+        original = SimpleNamespace(stdout=b"original-engine", returncode=0)
+        switched = SimpleNamespace(stdout=b"different-engine", returncode=0)
+        with patch.object(pilot, "run_command", side_effect=[
+            original, OSError("fixture: the original daemon disconnected"), switched,
+        ]) as run:
+            with self.assertRaises(pilot.EngineMismatch):
+                controller.stop_watched(TARGET)
+        self.assertEqual([entry.args[0][5:7] for entry in run.call_args_list], [
+            ["info", "--format"], ["container", "rm"], ["info", "--format"],
+        ])
+
     def test_final_admission_uses_armed_snapshot_and_can_block_start(self):
         self.controller.options = SimpleNamespace(
             watch=True, contract="contract", subject="tool", attestation="statement",

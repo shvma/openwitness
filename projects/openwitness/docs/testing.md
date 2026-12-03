@@ -33,9 +33,13 @@ cargo build --offline --locked -p ow-platform -p ow-harness -p ow-fixture -p ow-
 python3 adapters/github-issue/check_harness.py --bin-dir target/debug
 python3 scripts/demo.py --output /tmp/openwitness-check
 python3 -B scripts/suite-demo.py --output /tmp/openwitness-suite
+python3 -B scripts/provenance-demo.py --output /tmp/openwitness-provenance
+python3 -B scripts/dispatch-demo.py --output /tmp/openwitness-dispatch
 ```
 
 Для `--output` выберите новый каталог. В нём сохраняются отчёты измерения, решения CLI и API, отчёт расследования и `summary.json`. Тестовый приватный ключ используется в отдельном временном каталоге и удаляется после прогона.
+
+Демо подписанного журнала проверяет локальный MCP-процесс и HTTP-приёмник контрольных точек. Временные ключи и токен используются только в этом прогоне. Rust-тесты проверяют устаревшие и конфликтующие контрольные точки, конкурентную запись, решения без исполнения и привязку OTLP к подписанным вызовам.
 
 Для повторения на оптимизированных бинарниках добавьте `--release` к `cargo build` и `--bin-dir target/release` к скриптам. Полная сборка рабочей области на Linux требует зависимостей из `docker/Dockerfile.bpf`. Если на Linux доступны только зависимости платформы, передайте `--exclude ow-sensor` в `cargo clippy` и `cargo test`.
 

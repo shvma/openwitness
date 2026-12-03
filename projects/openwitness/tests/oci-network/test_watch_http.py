@@ -1,3 +1,4 @@
+import os
 import sys
 import tempfile
 import unittest
@@ -9,6 +10,31 @@ from unittest.mock import MagicMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 import oci_launch_http
+
+
+class LaunchTokenTests(unittest.TestCase):
+    def test_reads_an_operator_token_through_a_regular_file_symlink(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "operator.token"
+            path.write_bytes(b"x" * 32 + b"\n")
+            path.chmod(0o600)
+            link = root / "token"
+            link.symlink_to(path.name)
+            with patch.object(oci_launch_http.os, "open", wraps=os.open) as open_token:
+                self.assertEqual(oci_launch_http.read_token(link), b"Bearer " + b"x" * 32)
+                open_token.assert_called_once_with(link, os.O_RDONLY | os.O_NONBLOCK)
+
+    def test_rejects_nonprivate_or_nonregular_tokens(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "operator.token"
+            path.write_bytes(b"x" * 32)
+            path.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "private regular file"):
+                oci_launch_http.read_token(path)
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                oci_launch_http.read_token(root)
 
 
 class WatchedHttpTests(unittest.TestCase):

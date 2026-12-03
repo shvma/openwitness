@@ -1,4 +1,7 @@
+from base64 import b64decode, b64encode
 from contextlib import ExitStack, contextmanager
+from dataclasses import FrozenInstanceError
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
@@ -15,6 +18,7 @@ from unittest.mock import Mock, patch
 from openwitness_sdk import (
     AdmissionUnavailable,
     CatalogMismatch,
+    CheckpointReceipt,
     Client,
     DecisionStatus,
     ProtocolError,
@@ -37,6 +41,19 @@ def single(status="allow"):
         "reasons": [] if status == "allow" else [{"code": "drift", "check_id": "draft.private"}],
         "checks": [{"id": "draft.private", "status": "consistent"}],
     }
+
+
+def checkpoint_fixture():
+    scope = {"run_id": "run-01", "artifact_sha256": SUBJECT.sha256}
+    head = {"head_sha256": "d" * 64, "policy_sha256": "e" * 64, "entry_count": 1}
+    signed_body = {"schema": "openwitness.provenance-checkpoint/v1", "issuer": "anchor", **scope, **head}
+    envelope = json.dumps({
+        "payloadType": "application/vnd.openwitness.provenance-checkpoint.v1+json",
+        "payload": b64encode(json.dumps(signed_body).encode()).decode(),
+        "signatures": [{"keyid": "anchor", "sig": "test-envelope"}],
+    }) + "\r\n"
+    pins = {"checkpoint_sha256": sha256(envelope.encode()).hexdigest(), **scope}
+    return envelope, pins, {"schema": "openwitness.provenance-receiver-receipt/v1", **pins, **head}
 
 
 @contextmanager
@@ -111,6 +128,107 @@ class ClientTest(unittest.TestCase):
             self.assertIsNone(client.health())
             self.assertEqual(client.readiness(), REVISION)
             self.assertEqual([entry[0] for entry in requests], ["/healthz", "/readyz"])
+
+    def test_submit_checkpoint_preserves_exact_text_and_validates_receipt(self):
+        checkpoint, pins, reply = checkpoint_fixture()
+        journal = '{"issuer":"équipe"}\r\n'
+        headers = {"Content-Type": "application/json", "Cache-Control": "no-store"}
+        with gate(payload(200, reply, headers)) as (origin, requests):
+            client = Client(origin, expected_catalog_sha256=REVISION, bearer_token="test-fixture-token")
+            receipt = client.submit_checkpoint(journal, checkpoint, **pins)
+            self.assertIsInstance(receipt, CheckpointReceipt)
+            self.assertEqual(receipt, CheckpointReceipt(
+                **{name: value for name, value in reply.items() if name != "schema"},
+            ))
+            with self.assertRaises(FrozenInstanceError):
+                receipt.entry_count = 2
+            path, request, request_headers = requests[0]
+            self.assertEqual(path, "/v1/checkpoints")
+            self.assertEqual(request, {
+                "checkpoint": checkpoint, "journal": journal, "checkpoint_sha256": pins["checkpoint_sha256"],
+            })
+            self.assertEqual(request_headers["Authorization"], "Bearer test-fixture-token")
+
+    def test_checkpoint_rejects_bad_pin_scope_and_size_before_post(self):
+        checkpoint, pins, _ = checkpoint_fixture()
+        with gate(payload(400)) as (origin, requests):
+            client = Client(origin)
+            for changes, reason in (
+                ({"checkpoint_sha256": "f" * 64}, "independently supplied SHA-256"),
+                ({"run_id": "run-02"}, "different run or artifact"),
+                ({"artifact_sha256": "b" * 64}, "different run or artifact"),
+            ):
+                with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, reason):
+                    client.submit_checkpoint("journal\n", checkpoint, **{**pins, **changes})
+            with self.assertRaisesRegex(ValueError, "independently supplied SHA-256"):
+                client.submit_checkpoint("journal\n", checkpoint.replace("\r\n", "\n"), **pins)
+            with patch("openwitness_sdk.client._MAX_JOURNAL_BYTES", 2):
+                with self.assertRaisesRegex(ValueError, "journal exceeds its byte limit"):
+                    client.submit_checkpoint("é\n", checkpoint, **pins)
+            with patch("openwitness_sdk.client._MAX_CHECKPOINT_REQUEST_BYTES", 100):
+                with self.assertRaisesRegex(ValueError, "checkpoint submission exceeds"):
+                    client.submit_checkpoint("journal\n", checkpoint, **pins)
+            self.assertEqual(requests, [])
+
+    def test_checkpoint_rejects_noncanonical_base64_and_non_utf8_payload(self):
+        checkpoint, pins, _ = checkpoint_fixture()
+        envelope = json.loads(checkpoint)
+        utf16 = b64decode(envelope["payload"]).decode("utf-8").encode("utf-16")
+        with gate(payload(400)) as (origin, requests):
+            client = Client(origin)
+            for encoded in (envelope["payload"] + "=", b64encode(utf16).decode("ascii")):
+                with self.subTest(encoded=encoded):
+                    malformed = json.dumps({**envelope, "payload": encoded})
+                    exact_pin = sha256(malformed.encode("utf-8")).hexdigest()
+                    with self.assertRaisesRegex(ValueError, "valid provenance checkpoint payload"):
+                        client.submit_checkpoint("journal\n", malformed, **{**pins, "checkpoint_sha256": exact_pin})
+            self.assertEqual(requests, [])
+
+    def test_checkpoint_rejects_wrong_or_ambiguous_receipts(self):
+        checkpoint, pins, reply = checkpoint_fixture()
+        headers = {"Content-Type": "application/json", "Cache-Control": "no-store"}
+        for changes in (
+            {"run_id": "run-02"}, {"artifact_sha256": "b" * 64}, {"checkpoint_sha256": "c" * 64},
+            {"head_sha256": "2" * 64}, {"policy_sha256": "3" * 64}, {"entry_count": True},
+            {"schema": "other-schema"}, {"unrecognized": "fixture value"},
+        ):
+            with self.subTest(changes=changes), gate(payload(200, {**reply, **changes}, headers)) as (origin, _):
+                with self.assertRaisesRegex(ProtocolError, "does not match"):
+                    Client(origin).submit_checkpoint("journal\n", checkpoint, **pins)
+        duplicate = json.dumps(reply).replace('"entry_count": 1', '"entry_count": 1, "entry_count": 1').encode()
+        with gate(payload(200, duplicate, headers)) as (origin, _):
+            with self.assertRaisesRegex(ProtocolError, "valid UTF-8 JSON"):
+                Client(origin).submit_checkpoint("journal\n", checkpoint, **pins)
+        for changes in (
+            {"Content-Type": "text/plain"}, {"Cache-Control": "private"}, {"Content-Length": "1048577"},
+        ):
+            with self.subTest(headers=changes), gate(payload(200, reply, {**headers, **changes})) as (origin, _):
+                with self.assertRaises(ProtocolError):
+                    Client(origin).submit_checkpoint("journal\n", checkpoint, **pins)
+
+        def duplicate_media(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("content-type", "application/json")
+            handler.send_header("Cache-Control", "no-store")
+            handler.end_headers()
+            handler.wfile.write(json.dumps(reply).encode())
+
+        with gate(duplicate_media) as (origin, _), self.assertRaisesRegex(ProtocolError, "single application/json"):
+            Client(origin).submit_checkpoint("journal\n", checkpoint, **pins)
+
+    def test_checkpoint_does_not_redirect_or_expose_error_bodies(self):
+        checkpoint, pins, _ = checkpoint_fixture()
+        credential = "test-fixture-token"
+        with gate(payload(200)) as (destination, redirected):
+            for status, headers in ((307, {"Location": destination}), (409, {})):
+                with gate(payload(status, {"error": credential}, headers)) as (origin, requests):
+                    with self.assertRaises(AdmissionUnavailable) as raised:
+                        Client(origin, bearer_token=credential).submit_checkpoint("journal\n", checkpoint, **pins)
+                    self.assertEqual(raised.exception.http_status, status)
+                    self.assertNotIn(credential, str(raised.exception))
+                    self.assertEqual(len(requests), 1)
+            self.assertEqual(redirected, [])
 
     def test_pin_mismatch_on_precondition_and_on_decision(self):
         for status in (200, 412):

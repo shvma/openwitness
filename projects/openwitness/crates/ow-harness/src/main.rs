@@ -1,19 +1,21 @@
 mod budget;
+mod dispatch_run;
 mod mcp;
 mod observer;
 
 use anyhow::{Context, Result, bail, ensure};
 use budget::JsonBudget;
-use mcp::{Client, MAX_JSON_BYTES, Response, SCHEMA_VALIDATION_PROFILE, ToolSchemas};
+use dispatch_run::GuardedRun;
+use mcp::{Client, MAX_JSON_BYTES, Protocol, Response, SCHEMA_VALIDATION_PROFILE, ToolSchemas};
 use observer::{Observer, read_environment, start_stand};
 use ow_core::effects::parse_exact_json;
 use ow_core::interface::sha256_hex;
+use ow_platform::{digest_file, dispatch::Outcome, read_file_limited, release::unix_time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Child;
@@ -34,10 +36,14 @@ const USAGE: &str = "\
 ow-harness run --scenario FILE --output FILE [--capture FILE] [--transcript FILE]
     [--observer NAME=EXECUTABLE]... [--env NAME]... [--observer-env NAME]...
     [--observer-context NAME=VALUE]... [--timeout-ms N] [--run-timeout-ms N]
-    [--run-id ID] -- MCP_EXECUTABLE [ARG]...
+    [--run-id ID] [--dispatch FILE] [--mcp-protocol VERSION] -- MCP_EXECUTABLE [ARG]...
+ow-harness guard-plan --scenario FILE --output FILE --run-id ID
+    --principal ID --dispatch-policy FILE [--observer NAME=EXECUTABLE]...
+    [--env NAME]... [--observer-env NAME]... [--observer-context NAME=VALUE]...
+    [--timeout-ms N] [--run-timeout-ms N] [--mcp-protocol VERSION] -- MCP_EXECUTABLE [ARG]...
 ow-harness plan --scenario FILE --output FILE
     [--observer NAME=EXECUTABLE]... [--env NAME]... [--observer-env NAME]...
-    [--observer-context NAME=VALUE]... -- MCP_EXECUTABLE [ARG]...
+    [--observer-context NAME=VALUE]... [--mcp-protocol VERSION] -- MCP_EXECUTABLE [ARG]...
 Docker transport for run and plan: use --docker-socket ABSOLUTE_PATH -- /absolute/docker
     Run additionally requires --docker-container-id ID. --env and --run-id are unavailable.
     Run can use --observer-env-stdin to supply the declared observer values as a JSON object.
@@ -92,6 +98,7 @@ struct Options {
 }
 
 struct Plan {
+    protocol: Protocol,
     scenario: Scenario,
     scenario_hash: String,
     configuration_hash: String,
@@ -164,16 +171,61 @@ async fn main() -> Result<()> {
         .context("overall run timed out")?
 }
 
-async fn run(options: Options, finishes_by: Instant) -> Result<()> {
+async fn run(mut options: Options, finishes_by: Instant) -> Result<()> {
     let deadline = options.deadline()?;
+    if options.flags.contains_key("observer-env-stdin") {
+        let declared = std::mem::take(&mut options.observer_environment);
+        let (send, receive) = tokio::sync::oneshot::channel();
+        // A pipe without EOF can block its reader. Keep that thread outside
+        // the Tokio runtime so the CLI can exit when its run deadline expires.
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = send.send(read_environment(std::io::stdin().lock(), &declared));
+            })
+            .context("start observer environment reader")?;
+        options.observer_environment = receive
+            .await
+            .context("observer environment reader exited")??;
+    }
     let mut plan = Plan::load(&options, deadline).await?;
+    let guard = options
+        .flags
+        .get("dispatch")
+        .map(|path| GuardedRun::load(Path::new(path), &mut plan))
+        .transpose()?;
+    let dispatch_policy = if options.mode == "guard-plan" {
+        let path = input_path(options.required("dispatch-policy")?)?;
+        let policy = ow_platform::parse_json(&ow_platform::read_text(&path)?)?;
+        plan.inputs.insert(path);
+        Some(policy)
+    } else {
+        None
+    };
     let output = options.output("output", &plan.inputs)?;
     if options.mode == "plan" {
         return write_requirements(&output, &plan.scenario_hash, &plan.configuration_hash);
     }
     let run_id = options.run_id()?;
-    let capture = options.optional_output("capture", &plan.inputs)?;
-    let transcript = options.optional_output("transcript", &plan.inputs)?;
+    if let Some(policy) = dispatch_policy {
+        return plan
+            .dispatch_plan(
+                &run_id,
+                options.required("principal")?,
+                &policy,
+                &output,
+                deadline,
+            )
+            .await;
+    }
+    let mut capture = options.optional_output("capture", &plan.inputs)?;
+    let mut transcript = options.optional_output("transcript", &plan.inputs)?;
+    let output = if let Some(guard) = &guard {
+        capture = capture.map(|path| guard.output(path)).transpose()?;
+        transcript = transcript.map(|path| guard.output(path)).transpose()?;
+        guard.output(output)?
+    } else {
+        output
+    };
     let paths: Vec<_> = [Some(&output), capture.as_ref(), transcript.as_ref()]
         .into_iter()
         .flatten()
@@ -191,7 +243,9 @@ async fn run(options: Options, finishes_by: Instant) -> Result<()> {
         Instant::now() + plan.scenario.minimum_wait() < finishes_by,
         "overall run timed out: scheduled observation waits exceed the remaining run budget"
     );
-    let result = plan.execute(&run_id, timing, transcript.is_some()).await?;
+    let result = plan
+        .execute(&run_id, timing, transcript.is_some(), guard.as_ref())
+        .await?;
     if let Some(mut stand) = plan.stand.take() {
         stand.kill().await.context("terminate test service")?;
     }
@@ -233,11 +287,13 @@ async fn run(options: Options, finishes_by: Instant) -> Result<()> {
 impl Options {
     fn parse(mode: String, mut args: impl Iterator<Item = String>) -> Result<Self> {
         ensure!(
-            matches!(mode.as_str(), "run" | "plan" | "demo" | "demo-plan"),
+            matches!(
+                mode.as_str(),
+                "run" | "plan" | "guard-plan" | "demo" | "demo-plan"
+            ),
             "{USAGE}"
         );
-        let stdio = matches!(mode.as_str(), "run" | "plan");
-        let mut observer_env_stdin = false;
+        let stdio = matches!(mode.as_str(), "run" | "plan" | "guard-plan");
         let mut options = Self {
             mode,
             flags: BTreeMap::new(),
@@ -254,8 +310,7 @@ impl Options {
             }
             let name = flag.strip_prefix("--").context("expected an option")?;
             if name == "observer-env-stdin" && options.mode == "run" {
-                ensure!(!observer_env_stdin, "duplicate option --observer-env-stdin");
-                observer_env_stdin = true;
+                options.put(name, String::new())?;
                 continue;
             }
             if name == "docker-attach-running" && stdio {
@@ -304,6 +359,14 @@ impl Options {
                     );
                 }
                 "output" | "scenario" => options.put(name, value)?,
+                "mcp-protocol" if stdio => options.put(name, value)?,
+                "dispatch" if options.mode == "run" => options.put(name, value)?,
+                "dispatch-policy" | "principal" if options.mode == "guard-plan" => {
+                    options.put(name, value)?
+                }
+                "timeout-ms" | "run-timeout-ms" | "run-id" if options.mode == "guard-plan" => {
+                    options.put(name, value)?
+                }
                 "docker-socket" if stdio => options.put(name, value)?,
                 "docker-container-id" if options.mode == "run" => options.put(name, value)?,
                 "capture" | "transcript" | "timeout-ms" | "run-timeout-ms" | "run-id"
@@ -317,16 +380,21 @@ impl Options {
         }
         ensure!(
             stdio != options.server.is_empty(),
-            "run and plan require an explicit MCP executable after --; demo uses --fixture"
+            "run, plan and guard-plan require an explicit MCP executable after --; demo uses --fixture"
         );
+        if options.mode == "guard-plan" || options.flags.contains_key("dispatch") {
+            options.required("run-id")?;
+            ensure!(
+                !options.flags.contains_key("docker-socket"),
+                "dispatch authorization requires a directly measured MCP launcher"
+            );
+        }
         options.validate_docker_transport()?;
-        if observer_env_stdin {
+        if options.flags.contains_key("observer-env-stdin") {
             ensure!(
                 options.flags.contains_key("docker-socket"),
                 "--observer-env-stdin requires --docker-socket"
             );
-            options.observer_environment =
-                read_environment(std::io::stdin().lock(), &options.observer_environment)?;
         } else if options.mode == "run" {
             for (name, value) in &mut options.observer_environment {
                 *value = std::env::var(name)
@@ -407,6 +475,12 @@ impl Options {
         Ok(Duration::from_millis(value))
     }
 
+    fn protocol(&self) -> Result<Protocol> {
+        self.flags
+            .get("mcp-protocol")
+            .map_or(Ok(Protocol::Legacy), |version| Protocol::parse(version))
+    }
+
     fn run_timeout(&self) -> Result<Duration> {
         let value = self
             .flags
@@ -457,7 +531,7 @@ impl DemoInputs {
         );
         let fixture = input_path(options.required("fixture")?)?;
         let stand = input_path(options.required("stand")?)?;
-        let stand_hash = file_hash(&stand)?;
+        let stand_hash = digest_file(&stand)?;
         let scenario_path = options
             .flags
             .get("scenario")
@@ -537,6 +611,7 @@ fn write_requirements(path: &Path, scenario: &str, configuration: &str) -> Resul
 
 impl Plan {
     async fn load(options: &Options, deadline: Duration) -> Result<Self> {
+        let protocol = options.protocol()?;
         let mut inputs = BTreeSet::new();
         let mut measured = BTreeMap::new();
         let mut observers = BTreeMap::new();
@@ -544,7 +619,7 @@ impl Plan {
             if options.mode == "demo" {
                 let demo = DemoInputs::load(options)?;
                 measured.insert(demo.stand.clone(), demo.stand_hash.clone());
-                measured.insert(demo.fixture.clone(), file_hash(&demo.fixture)?);
+                measured.insert(demo.fixture.clone(), digest_file(&demo.fixture)?);
                 let (stand, readiness) =
                     start_stand(&demo.stand, demo.unavailable(), deadline).await?;
                 let arguments = demo.arguments();
@@ -573,11 +648,11 @@ impl Plan {
                 inputs.insert(path);
                 scenario.validate(|observer| options.observers.contains_key(observer))?;
                 let executable = input_path(&options.server[0])?;
-                let executable_hash = file_hash(&executable)?;
+                let executable_hash = digest_file(&executable)?;
                 measured.insert(executable.clone(), executable_hash.clone());
                 let mut observer_digests = BTreeMap::new();
                 for (id, path) in &options.observers {
-                    let digest = file_hash(path)?;
+                    let digest = digest_file(path)?;
                     measured.insert(path.clone(), digest.clone());
                     observer_digests.insert(id, digest);
                     observers.insert(id.clone(), Observer::Executable(path.clone()));
@@ -630,6 +705,9 @@ impl Plan {
                 };
                 config["working_directory"] = json!(std::env::current_dir()?);
                 config["mcp_schema_validation"] = json!(SCHEMA_VALIDATION_PROFILE);
+                if matches!(protocol, Protocol::Stateless) {
+                    config["mcp_protocol"] = json!(protocol.version());
+                }
                 config["observers"] = json!(observer_digests);
                 config["observer_environment_names"] =
                     json!(options.observer_environment.keys().collect::<Vec<_>>());
@@ -648,6 +726,7 @@ impl Plan {
             };
         inputs.extend(measured.keys().cloned());
         Ok(Self {
+            protocol,
             scenario,
             scenario_hash,
             configuration_hash: sha256_hex(&json_bytes(&config)?),
@@ -665,7 +744,7 @@ impl Plan {
     fn verify_artifacts(&self) -> Result<()> {
         for (path, original) in &self.measured {
             ensure!(
-                &file_hash(path)? == original,
+                &digest_file(path)? == original,
                 "{} changed during the scenario",
                 path.display()
             );
@@ -673,21 +752,23 @@ impl Plan {
         Ok(())
     }
 
-    async fn execute(
-        &self,
-        run_id: &str,
-        timing: RunTiming,
-        include_transcript: bool,
-    ) -> Result<RunOutput> {
-        let mut client = Client::start(
+    async fn start_client(&self, deadline: Duration) -> Result<Client> {
+        let mut client = Client::start_with_protocol(
             &self.executable,
             &self.arguments,
             &self.environment,
-            timing.operation_timeout,
+            deadline,
+            self.protocol,
         )?;
         client.initialize().await?;
-        let (interface_hash, tools_list, tools) = client.tool_list().await?;
-        let schemas = ToolSchemas::compile(&tools)?;
+        Ok(client)
+    }
+
+    fn validate_schemas(
+        &self,
+        tools: &BTreeMap<String, Value>,
+    ) -> Result<BTreeMap<String, ToolSchemas>> {
+        let schemas = ToolSchemas::compile_with_protocol(tools, self.protocol)?;
         for step in &self.scenario.steps {
             let schema = schemas
                 .get(&step.tool)
@@ -697,6 +778,48 @@ impl Plan {
                 "step {} arguments do not match tool inputSchema",
                 step.id
             );
+        }
+        Ok(schemas)
+    }
+
+    async fn dispatch_plan(
+        &self,
+        run_id: &str,
+        principal: &str,
+        policy: &ow_platform::provenance::Policy,
+        output: &Path,
+        deadline: Duration,
+    ) -> Result<()> {
+        let mut client = self.start_client(deadline).await?;
+        let (interface_hash, _, tools) = client.tool_list().await?;
+        self.validate_schemas(&tools)?;
+        client.close(false).await?;
+        self.verify_artifacts()?;
+        let report = dispatch_run::plan(self, run_id, &interface_hash, principal, policy)?;
+        write_atomic(output, &json_bytes(&report)?)
+    }
+
+    async fn execute(
+        &self,
+        run_id: &str,
+        timing: RunTiming,
+        include_transcript: bool,
+        guard: Option<&GuardedRun>,
+    ) -> Result<RunOutput> {
+        let mut client = self.start_client(timing.operation_timeout).await?;
+        let (interface_hash, tools_list, tools) = client.tool_list().await?;
+        let schemas = self.validate_schemas(&tools)?;
+        let mut scopes = BTreeMap::new();
+        if let Some(guard) = guard {
+            let now = unix_time()?;
+            for (index, step) in self.scenario.steps.iter().enumerate() {
+                let id = (index + 1).to_string();
+                let scope = guard.scope(self, run_id, &interface_hash, id.clone(), step)?;
+                guard.permits[&id]
+                    .authorize(&scope, now)
+                    .with_context(|| format!("dispatch authorization for call {id}"))?;
+                scopes.insert(id, scope);
+            }
         }
         let mut calls = Vec::new();
         let mut responses = Vec::new();
@@ -727,6 +850,28 @@ impl Plan {
                 &mut observation_budget,
             )
             .await?;
+            let pending = if let Some(guard) = guard {
+                let (latest, _, _) = client.tool_list().await?;
+                ensure!(
+                    latest == interface_hash,
+                    "MCP interface changed before dispatch"
+                );
+                self.verify_artifacts()?;
+                let permit = &guard.permits[&call_id];
+                let scope = &scopes[&call_id];
+                let pending = guard
+                    .store
+                    .begin(permit, scope, unix_time()?)
+                    .with_context(|| format!("record dispatch intent for call {call_id}"))?;
+                permit.authorize(scope, unix_time()?)?;
+                ensure!(
+                    Instant::now() < timing.finishes_by,
+                    "overall run timed out before dispatch"
+                );
+                Some(pending)
+            } else {
+                None
+            };
             let response = client
                 .request(
                     "tools/call",
@@ -745,6 +890,16 @@ impl Plan {
                 }
                 Response::Error(error) => ("failed", "error", error),
             };
+            if let Some(pending) = pending {
+                let outcome = if status == "succeeded" {
+                    Outcome::Succeeded
+                } else {
+                    Outcome::Failed
+                };
+                pending
+                    .finish(outcome, unix_time()?)
+                    .with_context(|| format!("record dispatch outcome for call {call_id}"))?;
+            }
             if let Some(wait) = step.after_wait_ms.filter(|wait| *wait > 0) {
                 timing
                     .wait_until(received_at + Duration::from_millis(wait))
@@ -1032,43 +1187,11 @@ fn validate_output(path: &str, inputs: &BTreeSet<PathBuf>) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn limited_file(path: &Path) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take((MAX_JSON_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= MAX_JSON_BYTES, "scenario is too large");
-    Ok(bytes)
-}
-
 fn read_scenario(path: &Path) -> Result<(Scenario, String)> {
-    let bytes = limited_file(path)?;
+    let bytes = read_file_limited(path, MAX_JSON_BYTES)?;
     let parsed = parse_exact_json(std::str::from_utf8(&bytes)?)?;
     let scenario = serde_json::from_value(parsed).context("invalid scenario")?;
     Ok((scenario, sha256_hex(&bytes)))
-}
-
-fn file_hash(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "{} is not a file",
-        path.display()
-    );
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
 }
 
 fn json_bytes(value: &impl Serialize) -> Result<Vec<u8>> {

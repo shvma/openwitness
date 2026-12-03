@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use dsse::{
-    Envelope, EnvelopeSignature, MAX_SIGNATURES, PREDICATE_TYPE, VerificationBudget,
-    VerifiedEvidence, generate_keypair, issue, public_key_hex, verify,
+    DISPATCH_PERMIT_PAYLOAD_TYPE, Envelope, EnvelopeSignature, INCIDENT_BUNDLE_PAYLOAD_TYPE,
+    MAX_SIGNATURES, PREDICATE_TYPE, PROVENANCE_CHECKPOINT_PAYLOAD_TYPE,
+    PROVENANCE_EVENT_PAYLOAD_TYPE, VerificationBudget, VerifiedEvidence, generate_keypair, issue,
+    public_key_hex, record_payload, record_verifying_key_hex, sign_record, verify, verify_record,
 };
 
 pub const TRUST_POLICY_SCHEMA: &str = "openwitness.trust-policy/v1";
@@ -83,7 +85,7 @@ pub enum DecisionStatus {
     Review,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasonCode {
     MissingAttestation,
@@ -107,7 +109,7 @@ pub enum ReasonCode {
     Drift,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reason {
     pub code: ReasonCode,

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
-use ow_core::{RunInput, derive_policy, interface, verify};
+use ow_core::{RunInput, derive_policy, interface, run::load_tools_pages, verify};
 
 const USAGE: &str = "usage:
   ow-verify verify <run_dir> [--baseline <run_dir>] [--out verdict.json]
@@ -93,9 +93,14 @@ fn refuse_input_overwrite(out: &Path, dirs: &[&Path]) -> Result<()> {
         Some(parent.canonicalize().ok()?.join(p.file_name()?))
     };
     let Some(o) = canon(out) else { return Ok(()) };
+    let resolved_output = o.canonicalize().ok();
     for d in dirs {
         for f in INPUTS {
-            if canon(&d.join(f)).as_ref() == Some(&o) {
+            let input = d.join(f);
+            let same_target = resolved_output
+                .as_ref()
+                .is_some_and(|resolved| input.canonicalize().ok().as_ref() == Some(resolved));
+            if same_target || canon(&input).as_ref() == Some(&o) {
                 bail!("--out {} указывает на входной файл прогона", out.display());
             }
         }
@@ -173,9 +178,7 @@ fn run(a: Args) -> Result<bool> {
             Ok(true)
         }
         "hash" => {
-            let text = std::fs::read_to_string(&a.target)
-                .with_context(|| format!("не читается {}", a.target.display()))?;
-            let v = interface::parse_strict(&text).map_err(|e| anyhow!(e))?;
+            let v = load_tools_pages(&a.target)?;
             println!("{}", interface::interface_hash(&v).map_err(|e| anyhow!(e))?);
             Ok(true)
         }

@@ -14,7 +14,12 @@ use ow_platform::{
     Evidence, compare, digest_file, minimized_evidence, parse_json, read_text, runtime, write_json,
 };
 
+mod dispatch_cli;
+mod incident_bundle_cli;
+mod mcp_http;
 mod oci_cli;
+mod provenance_cli;
+mod replay_cli;
 
 #[derive(Parser)]
 #[command(
@@ -34,6 +39,23 @@ enum Operation {
         #[command(subcommand)]
         operation: Box<oci_cli::Operation>,
     },
+    /// Sign a one-call execution permit or read a durable dispatch receipt.
+    Dispatch {
+        #[command(subcommand)]
+        operation: dispatch_cli::Operation,
+    },
+    /// Export or verify a minimized, separately signed investigation bundle.
+    IncidentBundle {
+        #[command(subcommand)]
+        operation: incident_bundle_cli::Operation,
+    },
+    /// Recompute signed-evidence decisions offline and compare policy revisions.
+    Replay {
+        #[command(subcommand)]
+        command: replay_cli::Command,
+    },
+    /// Connect a local stdio harness to a loopback MCP 2026-07-28 HTTP service.
+    McpHttp(mcp_http::Args),
     /// Evaluate captured observations against a contract.
     Verify {
         #[arg(long)]
@@ -131,6 +153,11 @@ enum Operation {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Sign and verify a role-bound session journal.
+    Provenance {
+        #[command(subcommand)]
+        operation: provenance_cli::Operation,
+    },
     /// Combine explicitly correlated execution, policy and outcome evidence.
     Trace {
         #[arg(long)]
@@ -145,6 +172,11 @@ enum Operation {
         appa: Option<PathBuf>,
         #[arg(long)]
         appa_replay: Option<PathBuf>,
+        /// Correlate explicitly bound spans from an OTLP/JSON traces export.
+        #[arg(long)]
+        otlp: Option<PathBuf>,
+        #[command(flatten)]
+        provenance: provenance_cli::TraceArgs,
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -257,6 +289,10 @@ fn decision_exit(status: DecisionStatus) -> u8 {
 fn run(command: Operation) -> Result<u8> {
     match command {
         Operation::Oci { operation } => oci_cli::run(*operation),
+        Operation::Dispatch { operation } => dispatch_cli::run(operation),
+        Operation::IncidentBundle { operation } => incident_bundle_cli::run(operation),
+        Operation::Replay { command } => replay_cli::run(command),
+        Operation::McpHttp(args) => mcp_http::run(args),
         Operation::Verify {
             contract,
             observations,
@@ -432,6 +468,7 @@ fn run(command: Operation) -> Result<u8> {
                 4
             })
         }
+        Operation::Provenance { operation } => provenance_cli::run(operation),
         Operation::Trace {
             contract,
             observations,
@@ -439,6 +476,8 @@ fn run(command: Operation) -> Result<u8> {
             openshell,
             appa,
             appa_replay,
+            otlp,
+            provenance,
             output,
         } => {
             let mut inputs = vec![contract.as_path(), &observations, &bindings];
@@ -447,25 +486,43 @@ fn run(command: Operation) -> Result<u8> {
                     openshell.as_deref(),
                     appa.as_deref(),
                     appa_replay.as_deref(),
+                    otlp.as_deref(),
                 ]
                 .into_iter()
                 .flatten(),
             );
+            inputs.extend(provenance.paths());
+            let output = provenance.report_output(output)?;
             protect_output(output.as_deref(), &inputs)?;
+            let verified = provenance.verify()?;
             let contract = Contract::parse(&read_text(&contract)?)?;
-            let observations = Observations::parse(&read_text(&observations)?)?;
+            let raw_observations = read_text(&observations)?;
             let bindings = load(&bindings)?;
             let openshell = openshell.as_deref().map(read_text).transpose()?;
             let appa = appa.as_deref().map(read_text).transpose()?;
             let replay = appa_replay.as_deref().map(read_text).transpose()?;
-            let report = runtime::correlate(
-                &contract,
-                &observations,
-                &bindings,
-                openshell.as_deref(),
-                appa.as_deref(),
-                replay.as_deref(),
-            )?;
+            let otlp = otlp.as_deref().map(read_text).transpose()?;
+            let context = runtime::RuntimeEvidence {
+                openshell: openshell.as_deref(),
+                appa: appa.as_deref(),
+                appa_replay: replay.as_deref(),
+                otlp: otlp.as_deref(),
+            };
+            let report = match verified {
+                Some(verified) => runtime::correlate_with_verified_context(
+                    &contract,
+                    &raw_observations,
+                    &bindings,
+                    context,
+                    verified,
+                )?,
+                None => runtime::correlate_with_context(
+                    &contract,
+                    &Observations::parse(&raw_observations)?,
+                    &bindings,
+                    context,
+                )?,
+            };
             write_json(output.as_deref(), &report)?;
             Ok(0)
         }

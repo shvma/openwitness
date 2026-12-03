@@ -27,6 +27,7 @@ exact release.
 
 - [Project overview](projects/openwitness/README.md)
 - [Command-line installation](projects/openwitness/docs/install.md)
+- [Signed action journal](projects/openwitness/docs/provenance.md)
 - [Python SDK](projects/openwitness/docs/sdk.md)
 - [Kubernetes deployment](projects/openwitness/docs/kubernetes.md)
 - [Security](projects/openwitness/SECURITY.md)

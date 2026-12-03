@@ -1,4 +1,4 @@
-"""Typed admission results and policy subjects."""
+"""Typed admission results, policy subjects, and checkpoint receipts."""
 
 from dataclasses import dataclass
 from enum import Enum
@@ -40,6 +40,16 @@ class Subject:
 class Reason:
     code: str
     check_id: Optional[str]
+
+
+@dataclass(frozen=True)
+class CheckpointReceipt:
+    run_id: str
+    artifact_sha256: str
+    checkpoint_sha256: str
+    head_sha256: str
+    policy_sha256: str
+    entry_count: int
 
 
 @dataclass(frozen=True)

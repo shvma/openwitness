@@ -23,6 +23,38 @@ const MAX_IMAGES: usize = 16;
 const VERSION: &str = "admission.k8s.io/v1";
 const KIND: &str = "AdmissionReview";
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DenialReason {
+    InvalidPodProfile,
+    ImageNotConfigured,
+    EvidenceRejected,
+    VerificationBudgetExceeded,
+}
+
+impl DenialReason {
+    fn status(self) -> Value {
+        let (reason, message) = match self {
+            Self::InvalidPodProfile => (
+                "OpenWitnessInvalidPodProfile",
+                "OpenWitness requires a supported platform-pinned OCI Pod profile",
+            ),
+            Self::ImageNotConfigured => (
+                "OpenWitnessImageNotConfigured",
+                "OpenWitness requires an OCI release for every Pod image in the requested namespace and platform",
+            ),
+            Self::EvidenceRejected => (
+                "OpenWitnessEvidenceRejected",
+                "OpenWitness requires valid OCI evidence for every platform-pinned Pod image",
+            ),
+            Self::VerificationBudgetExceeded => (
+                "OpenWitnessVerificationBudgetExceeded",
+                "OpenWitness could not check the OCI evidence within its verification budget",
+            ),
+        };
+        json!({"code": 403, "reason": reason, "message": message})
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct KubernetesReleaseFile {
@@ -125,20 +157,25 @@ impl KubernetesCatalog {
         Ok(Some(sha256_hex(&serde_json::to_vec(&entries)?)))
     }
 
-    pub(crate) fn permits(
+    pub(crate) fn verify(
         &self,
         request: &PodRequest,
-        mut decide: impl FnMut(&KubernetesRelease) -> bool,
-    ) -> bool {
-        let Some(releases) = self.0.get(&request.namespace) else {
-            return false;
-        };
-        request.images.iter().all(|image| {
-            releases.get(image).is_some_and(|release| {
-                release.image.platform.strip_prefix("linux/") == Some(request.arch.as_str())
-                    && decide(release)
-            })
-        })
+        mut decide: impl FnMut(&KubernetesRelease) -> Result<(), DenialReason>,
+    ) -> Result<(), DenialReason> {
+        let releases = self
+            .0
+            .get(&request.namespace)
+            .ok_or(DenialReason::ImageNotConfigured)?;
+        for image in &request.images {
+            let release = releases
+                .get(image)
+                .filter(|release| {
+                    release.image.platform.strip_prefix("linux/") == Some(request.arch.as_str())
+                })
+                .ok_or(DenialReason::ImageNotConfigured)?;
+            decide(release)?;
+        }
+        Ok(())
     }
 }
 
@@ -294,10 +331,10 @@ impl Review {
         })
     }
 
-    pub(crate) fn response(&self, denial: Option<&str>) -> Value {
+    pub(crate) fn response(&self, denial: Option<DenialReason>) -> Value {
         let mut response = json!({"uid": self.request.uid, "allowed": denial.is_none()});
-        if let Some(message) = denial {
-            response["status"] = json!({"code": 403, "message": message});
+        if let Some(reason) = denial {
+            response["status"] = reason.status();
         }
         json!({"apiVersion": VERSION, "kind": KIND, "response": response})
     }

@@ -26,7 +26,9 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use ow_admission::{DecisionStatus, Envelope, EnvelopeSignature, MAX_SIGNATURES, Subject};
+use ow_admission::{
+    DecisionStatus, Envelope, EnvelopeSignature, MAX_SIGNATURES, ReasonCode, Subject,
+};
 use ow_core::interface::sha256_hex;
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -41,7 +43,9 @@ use tokio::{
 
 pub use crate::release::{ReleasePolicy, unix_time};
 use crate::{
-    kubernetes::{KubernetesCatalog, KubernetesReleaseFile, MAX_REVIEW_BYTES, Review},
+    kubernetes::{
+        DenialReason, KubernetesCatalog, KubernetesReleaseFile, MAX_REVIEW_BYTES, Review,
+    },
     parse_json, read_text,
     suite::{MAX_SCENARIOS, SuitePolicy},
     validate_sha256,
@@ -535,13 +539,6 @@ async fn handle(State(state): State<Arc<GateState>>, request: Request) -> Respon
         let Some(snapshot) = state.snapshot() else {
             return catalog_unavailable();
         };
-        let subject = input.subject.0;
-        let Some(policy) = snapshot.policies.get(&subject.name) else {
-            return error(
-                StatusCode::NOT_FOUND,
-                "subject has no configured admission policy",
-            );
-        };
         if let Some(expected) = &input.expected_catalog_sha256 {
             if validate_sha256(expected).is_err() {
                 return error(StatusCode::BAD_REQUEST, "invalid catalog SHA-256");
@@ -553,6 +550,13 @@ async fn handle(State(state): State<Arc<GateState>>, request: Request) -> Respon
                 );
             }
         }
+        let subject = input.subject.0;
+        let Some(policy) = snapshot.policies.get(&subject.name) else {
+            return error(
+                StatusCode::NOT_FOUND,
+                "subject has no configured admission policy",
+            );
+        };
         let Ok(now) = unix_time() else {
             return error(StatusCode::INTERNAL_SERVER_ERROR, "clock unavailable");
         };
@@ -611,33 +615,42 @@ async fn handle_kubernetes(State(state): State<Arc<GateState>>, request: Request
             return error(StatusCode::INTERNAL_SERVER_ERROR, "clock unavailable");
         };
         let mut budget = ow_admission::VerificationBudget::default();
-        let allowed = review.pod().is_ok_and(|pod| {
-            snapshot.kubernetes.permits(&pod, |release| {
-                snapshot
-                    .policies
-                    .get(&release.subject)
-                    .is_some_and(|policy| {
-                        let SubjectPolicy::Single(policy) = policy else {
-                            return false;
-                        };
-                        policy
-                            .decide_isolated_oci_with_budget(
-                                release.subject.clone(),
-                                &release.image,
-                                &release.attestation,
-                                now,
-                                &mut budget,
-                            )
-                            .is_ok_and(|decision| decision.status == DecisionStatus::Allow)
-                    })
-            })
-        });
+        let result = review
+            .pod()
+            .map_err(|_| DenialReason::InvalidPodProfile)
+            .and_then(|pod| {
+                snapshot.kubernetes.verify(&pod, |release| {
+                    let Some(SubjectPolicy::Single(policy)) =
+                        snapshot.policies.get(&release.subject)
+                    else {
+                        return Err(DenialReason::EvidenceRejected);
+                    };
+                    let decision = policy
+                        .decide_isolated_oci_with_budget(
+                            release.subject.clone(),
+                            &release.image,
+                            &release.attestation,
+                            now,
+                            &mut budget,
+                        )
+                        .map_err(|_| DenialReason::EvidenceRejected)?;
+                    if decision.status == DecisionStatus::Allow {
+                        Ok(())
+                    } else if decision
+                        .reasons
+                        .iter()
+                        .any(|reason| reason.code == ReasonCode::VerificationBudgetExceeded)
+                    {
+                        Err(DenialReason::VerificationBudgetExceeded)
+                    } else {
+                        Err(DenialReason::EvidenceRejected)
+                    }
+                })
+            });
         if !state.still_active(&snapshot) {
             return catalog_unavailable();
         }
-        let response = review.response((!allowed).then_some(
-            "OpenWitness requires valid OCI evidence for every platform-pinned Pod image",
-        ));
+        let response = review.response(result.err());
         with_catalog(Json(response).into_response(), &snapshot)
     })
     .await
@@ -704,7 +717,7 @@ pub fn serve(
         })
 }
 
-async fn serve_http(
+pub(crate) async fn serve_http(
     listener: TcpListener,
     app: Router,
     shutdown: impl Future<Output = ()>,
@@ -759,6 +772,149 @@ mod tests {
     use axum::body::Body;
     use serde_json::Value;
     use std::fs;
+
+    #[tokio::test]
+    async fn kubernetes_admission_reports_stable_denial_reasons() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let write_json = |name, value: &Value| fs::write(root.join(name), value.to_string());
+        fs::write(
+            root.join("contract.json"),
+            include_str!("../../../examples/draft/effect-contract.json"),
+        )?;
+        let trusted_issuers = (0..17)
+            .map(|index| {
+                let (_, key) = ow_admission::generate_keypair()?;
+                Ok((format!("test-issuer-{index}"), key))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        write_json(
+            "policy.json",
+            &json!({
+                "schema": "openwitness.trust-policy/v1", "trusted_issuers": trusted_issuers,
+                "required_checks": ["draft.private"], "max_age_seconds": 60,
+            }),
+        )?;
+        write_json(
+            "requirements.json",
+            &json!({
+                "schema": "openwitness.requirements/v1", "scenario_sha256": "1".repeat(64),
+                "configuration_sha256": "2".repeat(64),
+            }),
+        )?;
+        let config = json!({
+            "os": "linux", "architecture": "arm64",
+            "rootfs": {"type": "layers", "diff_ids": [format!("sha256:{}", "3".repeat(64))]},
+        })
+        .to_string();
+        fs::write(root.join("config.json"), &config)?;
+        let manifest = json!({
+            "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": format!("sha256:{}", sha256_hex(config.as_bytes())), "size": config.len(),
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": format!("sha256:{}", "4".repeat(64)), "size": 1,
+            }],
+        })
+        .to_string();
+        fs::write(root.join("manifest.json"), &manifest)?;
+        let image = format!(
+            "registry.example/fixture@sha256:{}",
+            sha256_hex(manifest.as_bytes())
+        );
+        write_json(
+            "rejected.json",
+            &json!({
+                "payloadType": "application/vnd.in-toto+json", "payload": "e30=",
+                "signatures": [{"keyid": "test-issuer-0", "sig": "not-a-signature"}],
+            }),
+        )?;
+        write_json(
+            "budget.json",
+            &json!({
+                "payloadType": "application/vnd.in-toto+json", "payload": "e30=",
+                "signatures": vec![json!({"keyid": "", "sig": format!("{}==", "A".repeat(86))}); MAX_SIGNATURES],
+            }),
+        )?;
+        let releases = ["rejected", "budget"].map(|namespace| json!({
+            "namespace": namespace, "image": image, "subject": "fixture", "platform": "linux/arm64",
+            "manifest": "manifest.json", "config": "config.json", "attestation": format!("{namespace}.json"),
+        }));
+        write_json(
+            "catalog.json",
+            &json!({
+                "schema": CATALOG_SCHEMA, "kubernetes_releases": releases,
+                "subjects": [{"name": "fixture", "contract": "contract.json", "policy": "policy.json",
+                    "requirements": "requirements.json"}],
+            }),
+        )?;
+        let state = Arc::new(GateState::new(read_catalog(&root.join("catalog.json"))?));
+        for (reference, namespace, arch, reason) in [
+            (
+                "registry.example/fixture:latest",
+                "rejected",
+                "arm64",
+                "OpenWitnessInvalidPodProfile",
+            ),
+            (
+                image.as_str(),
+                "unconfigured",
+                "arm64",
+                "OpenWitnessImageNotConfigured",
+            ),
+            (
+                image.as_str(),
+                "rejected",
+                "amd64",
+                "OpenWitnessImageNotConfigured",
+            ),
+            (
+                image.as_str(),
+                "rejected",
+                "arm64",
+                "OpenWitnessEvidenceRejected",
+            ),
+            (
+                image.as_str(),
+                "budget",
+                "arm64",
+                "OpenWitnessVerificationBudgetExceeded",
+            ),
+        ] {
+            let review = json!({
+                "apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "request": {
+                    "uid": "review-uid", "namespace": namespace,
+                    "resource": {"group": "", "version": "v1", "resource": "pods"},
+                    "operation": "CREATE", "object": {"apiVersion": "v1", "kind": "Pod", "spec": {
+                        "nodeSelector": {"kubernetes.io/os": "linux", "kubernetes.io/arch": arch},
+                        "containers": [{"image": reference}],
+                    }},
+                },
+            });
+            let request = Request::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(review.to_string()))?;
+            let response = handle_kubernetes(State(Arc::clone(&state)), request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = to_bytes(response.into_body(), MAX_DECISION_BYTES).await?;
+            let body: Value = serde_json::from_slice(&body)?;
+            assert_eq!(body["response"]["uid"], "review-uid");
+            assert_eq!(body["response"]["allowed"], false);
+            assert_eq!(body["response"]["status"]["code"], 403);
+            assert_eq!(body["response"]["status"]["reason"], reason);
+            assert!(
+                !body["response"]["status"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(reference)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn decisions_are_bounded_before_an_allow_response_is_sent() {
@@ -901,6 +1057,50 @@ mod tests {
         ));
         assert!(parse_json::<ConfiguredSubject>(&mixed.to_string()).is_err());
         assert!(parse_json::<ConfiguredSubject>(&broken.to_string()).is_err());
+    }
+
+    #[tokio::test]
+    async fn catalog_precondition_takes_precedence_for_an_unconfigured_subject() -> Result<()> {
+        let pin = "a".repeat(64);
+        let active = ReleasePolicy::from_contents(
+            include_str!("../../../examples/draft/effect-contract.json"),
+            r#"{"schema":"openwitness.trust-policy/v1","trusted_issuers":{},
+                "required_checks":["draft.private"],"max_age_seconds":60}"#,
+            &json!({
+                "schema": "openwitness.requirements/v1",
+                "scenario_sha256": "1".repeat(64),
+                "configuration_sha256": "2".repeat(64),
+            })
+            .to_string(),
+        )?;
+        let state = Arc::new(GateState::new(CatalogSnapshot {
+            policies: BTreeMap::from([("present".into(), SubjectPolicy::Single(Box::new(active)))]),
+            kubernetes: KubernetesCatalog::load(Path::new("."), Vec::new())?,
+            fingerprint: HeaderValue::from_str(&pin)?,
+            pinned_source: None,
+        }));
+        for (supplied, status) in [
+            ("invalid".to_owned(), StatusCode::BAD_REQUEST),
+            ("b".repeat(64), StatusCode::PRECONDITION_FAILED),
+            (pin.clone(), StatusCode::NOT_FOUND),
+        ] {
+            let request = Request::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "subject": {"name": "removed", "sha256": "0".repeat(64)},
+                        "expected_catalog_sha256": supplied,
+                    })
+                    .to_string(),
+                ))?;
+            let response = handle(State(Arc::clone(&state)), request).await;
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            if status == StatusCode::PRECONDITION_FAILED {
+                assert_eq!(response.headers()[CATALOG_DIGEST_HEADER], pin.as_str());
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

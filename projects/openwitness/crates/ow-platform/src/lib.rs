@@ -1,17 +1,27 @@
 //! Portable effect evidence, consumer requirements and file-backed integration helpers.
 
+pub mod dispatch;
 mod files;
 pub mod gate;
+pub mod incident_bundle;
 mod kubernetes;
 mod minimize;
 pub mod oci;
 pub mod oci_identity;
+pub mod otel;
+pub mod provenance;
+pub mod provenance_http;
+pub mod provenance_store;
 pub mod release;
+pub mod replay;
 pub mod runtime;
 pub mod suite;
 
-pub use files::{create_new, digest_file, fetch, publish, read_text, write_json};
-pub use minimize::minimized_evidence;
+pub use files::{
+    create_new, digest_file, fetch, output_outside, publish, read_file_limited, read_text,
+    write_json,
+};
+pub use minimize::{arguments_sha256, minimized_evidence};
 
 use anyhow::{Context, Result, ensure};
 use ow_admission::{Check, CheckStatus};

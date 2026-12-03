@@ -17,7 +17,7 @@
 
 use std::{fs::File, io::Read, path::Path};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -65,16 +65,45 @@ fn parse_records<T: DeserializeOwned>(
     Ok(out)
 }
 
-fn read(dir: &Path, name: &str, max_bytes: usize) -> Result<String> {
-    let p = dir.join(name);
-    let mut content = String::new();
-    File::open(&p)
-        .and_then(|file| file.take(max_bytes as u64 + 1).read_to_string(&mut content))
-        .with_context(|| format!("не читается {}", p.display()))?;
-    if content.len() > max_bytes {
-        bail!("{name}: превышен предел {max_bytes} байт");
+fn read(path: &Path, max_bytes: usize) -> Result<String> {
+    let label = path.display();
+    ensure!(
+        path.metadata()
+            .with_context(|| format!("не читается {label}"))?
+            .is_file(),
+        "{label}: требуется обычный файл"
+    );
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // Если файл заменился именованным каналом после проверки, open не зависнет.
+        options.custom_flags(libc::O_NONBLOCK);
     }
+    let file = options
+        .open(path)
+        .with_context(|| format!("не читается {label}"))?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "{label}: требуется обычный файл"
+    );
+    let mut content = String::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_string(&mut content)
+        .with_context(|| format!("не читается {label}"))?;
+    ensure!(
+        content.len() <= max_bytes,
+        "{label}: превышен предел {max_bytes} байт"
+    );
     Ok(content)
+}
+
+/// Читает ограниченный по размеру список инструментов без неоднозначных ключей.
+pub fn load_tools_pages(path: &Path) -> Result<Value> {
+    parse_strict(&read(path, MAX_CONFIG_BYTES)?)
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))
 }
 
 impl RunInput {
@@ -82,23 +111,23 @@ impl RunInput {
     pub fn load(dir: &Path) -> Result<Self> {
         // tools_list.json — строгий разбор (дубль ключа — ошибка входа); ошибки формы
         // tools/list разбирает interface, в безопасную сторону.
-        let tools_pages = parse_strict(&read(dir, "tools_list.json", MAX_CONFIG_BYTES)?)
-            .map_err(|e| anyhow::anyhow!("tools_list.json: {e}"))?;
+        let tools_pages = load_tools_pages(&dir.join("tools_list.json"))?;
+        let stand = read(&dir.join("stand.json"), MAX_CONFIG_BYTES)?;
+        let stand = parse_strict(&stand).map_err(|error| anyhow::anyhow!("stand.json: {error}"))?;
         let mut run = RunInput {
             tools_pages,
             calls: parse_records(
-                &read(dir, "calls.jsonl", MAX_CONFIG_BYTES)?,
+                &read(&dir.join("calls.jsonl"), MAX_CONFIG_BYTES)?,
                 "calls.jsonl",
                 MAX_CALLS,
             )?,
             effects: parse_jsonl(
-                &read(dir, "effects.jsonl", MAX_EFFECT_BYTES)?,
+                &read(&dir.join("effects.jsonl"), MAX_EFFECT_BYTES)?,
                 "effects.jsonl",
             )?,
-            meta: serde_json::from_str(&read(dir, "observation.json", MAX_CONFIG_BYTES)?)
+            meta: serde_json::from_str(&read(&dir.join("observation.json"), MAX_CONFIG_BYTES)?)
                 .context("observation.json")?,
-            stand: serde_json::from_str(&read(dir, "stand.json", MAX_CONFIG_BYTES)?)
-                .context("stand.json")?,
+            stand: serde_json::from_value(stand).context("stand.json")?,
         };
         run.validate()?;
         Ok(run)

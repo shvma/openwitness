@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+from hashlib import sha256
 import http.client
 import json
 from pathlib import Path
@@ -172,6 +173,7 @@ def run(bins, output):
         save(consumer / "release.comparison.json", release_diff)
 
         admit_args, good = admissions["baseline"]
+        replay_case = run_replay(cli, consumer, policy, capture_paths["baseline"], good)
         missing = json.loads(command(*admit_args, "--attestation", consumer / "missing.json", expected=4))
         require(missing["status"] == "review", "missing attestations must go to review")
 
@@ -245,11 +247,38 @@ def run(bins, output):
             "wrong_contract", "changed_interface", "mixed_capture",
         ],
         "http_cases": gate_cases,
+        "offline_replay": replay_case,
     })
 
     for mode, (verdict, decision, _) in MODES.items():
         print(f"{mode:17} {verdict:12} {decision}")
     print("fixed-configuration release comparison, trust pins, record correlation and HTTP admission verified")
+
+
+def run_replay(cli, consumer, policy, capture, envelope):
+    baseline = load(capture)
+    requirements = consumer / "baseline.requirements.json"
+    historical_pin = command(cli, "replay", "fingerprint", "--contract", CONTRACT,
+                             "--policy", policy, "--requirements", requirements).strip()
+    candidate = consumer / "baseline.revoked.policy.json"
+    save(candidate, {**load(policy), "revoked_subjects": [baseline["artifact_sha256"]]})
+    report = json.loads(command(
+        cli, "replay", "evaluate", "--contract", CONTRACT, "--policy", policy,
+        "--requirements", requirements, "--historical-policy-sha256", historical_pin,
+        "--evaluated-at", baseline["completed_at"], "--attestation", envelope,
+        "--attestation-sha256", sha256(envelope.read_bytes()).hexdigest(),
+        "--subject", SUBJECT, "--artifact-sha256", baseline["artifact_sha256"],
+        "--recorded-decision", consumer / "baseline.decision.json",
+        "--candidate-contract", CONTRACT, "--candidate-policy", candidate,
+        "--candidate-requirements", requirements,
+    ))
+    require(report["recorded_decision_matched"] and report["historical"]["decision"]["status"] == "allow",
+            "offline replay did not reproduce the archived decision")
+    require(report["what_if"]["decision"]["status"] == "deny"
+            and any(reason["code"] == "revoked_subject" for reason in report["what_if"]["differences"]["reasons_added"]),
+            "offline replay did not explain candidate revocation")
+    save(consumer / "policy.replay.json", report)
+    return {"recorded_decision_matched": True, "historical": "allow", "what_if": "deny"}
 
 
 def run_gate(cli, consumer, captures, admissions):

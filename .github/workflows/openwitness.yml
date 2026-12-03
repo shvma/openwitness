@@ -12,6 +12,7 @@ on:
       - '.github/workflows/openwitness.yml'
       - '.github/workflows/openwitness-release.yml'
   workflow_dispatch:
+  workflow_call:
   schedule:
     - cron: '41 5 * * 2'
 
@@ -40,12 +41,14 @@ jobs:
           cargo +1.95.0 test --locked --workspace --exclude ow-sensor
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s adapters/github-issue
           python3 -B -m unittest discover -s tests/oci-network
-      - name: Build and verify releases offline
+      - name: Run local effect, provenance and dispatch demos
         run: |
           cargo +1.95.0 build --locked -p ow-platform -p ow-harness -p ow-fixture -p ow-stand
           python3 adapters/github-issue/check_harness.py --bin-dir target/debug
           python3 scripts/demo.py --output "${RUNNER_TEMP}/ow-demo"
           python3 -B scripts/suite-demo.py --output "${RUNNER_TEMP}/ow-suite"
+          python3 -B scripts/provenance-demo.py --output "${RUNNER_TEMP}/ow-provenance"
+          python3 -B scripts/dispatch-demo.py --output "${RUNNER_TEMP}/ow-dispatch"
       - name: Install and test the Python SDK
         run: |
           /usr/bin/python3.12 -m venv "${RUNNER_TEMP}/ow-sdk-env"
@@ -81,6 +84,8 @@ jobs:
           path: |
             ${{ runner.temp }}/ow-demo/
             ${{ runner.temp }}/ow-suite/
+            ${{ runner.temp }}/ow-provenance/summary.json
+            ${{ runner.temp }}/ow-dispatch/summary.json
   dependency-advisories:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04

@@ -238,11 +238,25 @@ def checksum_manifest(directory):
             writer.write(f"{sha256(path)}  {path.name}\n")
 
 
+def release_notes(changelog, version):
+    heading = re.compile(rf"\[{re.escape(version)}\](?: - \d{{4}}-\d{{2}}-\d{{2}})?")
+    matches = []
+    for section in re.split(r"^## ", changelog, flags=re.MULTILINE)[1:]:
+        title, _, body = section.partition("\n")
+        if heading.fullmatch(title):
+            matches.append(body.strip())
+    if len(matches) != 1 or not matches[0]:
+        raise ValueError(f"expected one nonempty changelog entry for {version}")
+    return matches[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     operations = parser.add_subparsers(dest="command", required=True)
     version = operations.add_parser("version")
     version.add_argument("--tag")
+    notes = operations.add_parser("notes")
+    notes.add_argument("--tag")
     package = operations.add_parser("pack")
     package.add_argument("--target", required=True, choices=sorted(TARGETS.values()))
     package.add_argument("--bin-dir", required=True, type=Path)
@@ -254,11 +268,14 @@ def main():
     sums = operations.add_parser("checksums")
     sums.add_argument("directory", type=Path)
     args = parser.parse_args()
-    if args.command == "version":
+    if args.command in {"version", "notes"}:
         expected = workspace_version()
         if args.tag is not None and args.tag != TAG_PREFIX + expected:
             parser.error(f"tag must match the Cargo workspace version: {TAG_PREFIX}{expected}")
-        print(expected)
+        if args.command == "notes":
+            print(release_notes((ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), expected))
+        else:
+            print(expected)
     elif args.command == "pack":
         pack(args.target, args.bin_dir, args.output_dir)
     elif args.command == "notices":

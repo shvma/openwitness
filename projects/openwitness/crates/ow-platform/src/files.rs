@@ -6,42 +6,55 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
 
-pub fn read_text(path: &Path) -> Result<String> {
+pub(crate) fn open_regular_file(path: &Path, expected_type: &str) -> Result<File> {
     ensure!(
         fs::metadata(path)?.is_file(),
-        "{} is not a regular file",
+        "{} is not {expected_type}",
         path.display()
     );
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // A named pipe substituted after the first check must not block open.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
     ensure!(
         file.metadata()?.is_file(),
-        "{} is not a regular file",
+        "{} is not {expected_type}",
         path.display()
     );
+    Ok(file)
+}
+
+/// Read a regular file up to the caller's byte limit.
+pub fn read_file_limited(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = open_regular_file(path, "a regular file")?;
     let mut bytes = Vec::new();
-    file.take(MAX_JSON_BYTES + 1).read_to_end(&mut bytes)?;
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
     ensure!(
-        bytes.len() as u64 <= MAX_JSON_BYTES,
+        bytes.len() <= max_bytes,
         "{} exceeds input size limit",
         path.display()
     );
-    String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
+    Ok(bytes)
+}
+
+pub fn read_text(path: &Path) -> Result<String> {
+    String::from_utf8(read_file_limited(path, MAX_JSON_BYTES)?)
+        .with_context(|| format!("{} is not UTF-8", path.display()))
 }
 
 pub fn digest_file(path: &Path) -> Result<String> {
-    ensure!(
-        fs::metadata(path)?.is_file(),
-        "{} is not an artifact file",
-        path.display()
-    );
-    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "{} is not an artifact file",
-        path.display()
-    );
+    let mut file = open_regular_file(path, "an artifact file")?;
     let mut sha256 = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     loop {
@@ -144,6 +157,31 @@ fn inside_object_directory(path: &Path, store: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Resolve an output path while keeping it outside independently managed state.
+pub fn output_outside(output: &Path, protected: &Path) -> Result<PathBuf> {
+    let protected = protected
+        .canonicalize()
+        .context("resolve protected directory")?;
+    let directory = parent(output)
+        .canonicalize()
+        .with_context(|| format!("resolve output directory for {}", output.display()))?;
+    let name = output.file_name().context("output must name a file")?;
+    let destination = directory.join(name);
+    ensure!(
+        !inside_object_directory(&directory, &protected)?,
+        "output must be outside the protected directory"
+    );
+    match destination.canonicalize() {
+        Ok(existing) => ensure!(
+            !inside_object_directory(&existing, &protected)?,
+            "output must be outside the protected directory"
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("resolve existing output"),
+    }
+    Ok(destination)
+}
+
 pub fn fetch(root: &Path, digest: &str, output: Option<&Path>) -> Result<()> {
     let entry = registry_entry(root, digest)?;
     let source = read_text(&entry)?;
@@ -153,27 +191,9 @@ pub fn fetch(root: &Path, digest: &str, output: Option<&Path>) -> Result<()> {
     );
     match output {
         Some(path) => {
-            let store = parent(&entry)
-                .canonicalize()
-                .context("resolve registry object directory")?;
-            let directory = parent(path)
-                .canonicalize()
-                .with_context(|| format!("resolve output directory for {}", path.display()))?;
-            let name = path.file_name().context("output must name a file")?;
-            let destination = directory.join(name);
-            ensure!(
-                !inside_object_directory(&directory, &store)?,
-                "registry fetch output must be outside the object directory"
-            );
-            match destination.canonicalize() {
-                Ok(existing) => ensure!(
-                    !inside_object_directory(&existing, &store)?,
-                    "registry fetch output must be outside the object directory"
-                ),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("resolve existing fetch output"),
-            }
-            let mut file = NamedTempFile::new_in(directory)?;
+            let destination =
+                output_outside(path, parent(&entry)).context("validate registry fetch output")?;
+            let mut file = NamedTempFile::new_in(parent(&destination))?;
             file.write_all(source.as_bytes())?;
             file.as_file().sync_all()?;
             file.persist(&destination)
@@ -182,4 +202,47 @@ pub fn fetch(root: &Path, digest: &str, output: Option<&Path>) -> Result<()> {
         None => io::stdout().lock().write_all(source.as_bytes())?,
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{ffi::CString, os::unix::fs::symlink};
+
+    #[test]
+    fn reads_and_hashes_regular_file_symlinks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("input");
+        let link = directory.path().join("link");
+        fs::write(&path, "input").unwrap();
+        symlink(&path, &link).unwrap();
+
+        assert_eq!(read_text(&link).unwrap(), "input");
+        assert_eq!(read_file_limited(&link, 5).unwrap(), b"input");
+        assert!(read_file_limited(&link, 4).is_err());
+        assert_eq!(digest_file(&link).unwrap(), digest_file(&path).unwrap());
+    }
+
+    #[test]
+    fn rejects_named_pipes_as_inputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pipe");
+        let name = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+
+        // The name remains a valid NUL-terminated path for the duration of mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+        assert!(
+            read_text(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("is not a regular file")
+        );
+        assert!(
+            digest_file(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("is not an artifact file")
+        );
+    }
 }

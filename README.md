@@ -4,7 +4,7 @@
 
 OpenWitness runs a declared Model Context Protocol (MCP) scenario and uses a separate observer to check selected resource state. The signed evidence binds those observations to the artifact and scenario. The verifier applies the deployer’s contract and trust policy when deciding whether to admit the release.
 
-[Quickstart](#quickstart) · [Platform](projects/openwitness/docs/platform.md) · [Python SDK](projects/openwitness/docs/sdk.md) · [Kubernetes](projects/openwitness/docs/kubernetes.md)
+[Quickstart](#quickstart) · [Platform](projects/openwitness/docs/platform.md) · [Python SDK](projects/openwitness/docs/sdk.md) · [Kubernetes](projects/openwitness/docs/kubernetes.md) · [Changelog](projects/openwitness/CHANGELOG.md)
 
 ## Why OpenWitness
 
@@ -34,7 +34,7 @@ The baseline is allowed, an unexpected access-list change is denied, and missing
 - **CI and release gates** verify signed DSSE evidence through the CLI or HTTP API. The Python SDK calls the API. Policies can require evidence for multiple scenarios.
 - **Kubernetes** can require signed OCI evidence for platform-pinned Pod images through a validating admission webhook in configured namespaces.
 - **Docker** can qualify an isolated image, enforce stateful egress rules in the local pilot and stop a workload after a monitored violation.
-- **Runtime investigations** can correlate observed effects offline with imported OpenShell and OpenAPPA records. See the [supported log formats](projects/openwitness/docs/platform.md). A signed chain of action provenance is on the roadmap.
+- **Runtime investigations** correlate observed effects with imported OpenShell, OpenAPPA and OpenTelemetry records. The signed journal records the session initiator asserted by the trusted gateway and ties call approvals to exact tool arguments. An independently operated checkpoint receiver retains the accepted head and rejects stale or conflicting journals. [Supported log formats](projects/openwitness/docs/platform.md) · [Signed action journal](projects/openwitness/docs/provenance.md)
 
 [OpenShell](https://github.com/ai-openshell/openshell) provides an isolated agent runtime. [OpenAPPA](https://github.com/archestra-ai/openappa) applies information-flow policy before tool calls. OpenWitness supplies measured evidence for admitting a particular MCP release.
 

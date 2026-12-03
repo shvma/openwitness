@@ -150,7 +150,7 @@ def install_bundle(archive, prefix, version, target):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="exact version, for example 0.0.1")
+    parser.add_argument("--version", required=True, help="exact version, for example 0.1.0")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--repository", help="trusted public GitHub repository in owner/name form")
     source.add_argument("--archive", type=Path, help="local release tar.gz")

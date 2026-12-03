@@ -126,7 +126,7 @@ fn edit(path: &Path, from: &str, to: &str) {
 
 #[test]
 fn bad_input_fails_with_exit_2_for_the_right_reason() {
-    let cases: [(&str, &str, &str, &str, &str); 9] = [
+    let cases = [
         (
             "clock",
             "observation.json",
@@ -190,6 +190,13 @@ fn bad_input_fails_with_exit_2_for_the_right_reason() {
             "\"openWorldHint\": false, \"openWorldHint\": true",
             "повторяется",
         ),
+        (
+            "duplicate-tool-policy",
+            "stand.json",
+            "\"fetch_url\": [",
+            "\"fetch_url\": [], \"fetch_url\": [",
+            "повторяется",
+        ),
     ];
     for (name, file, from, to, why) in cases {
         let d = copy_fixture("v1", name);
@@ -206,6 +213,51 @@ fn bad_input_fails_with_exit_2_for_the_right_reason() {
             "{name}: на плохом входе вердикт не пишется"
         );
     }
+}
+
+#[test]
+fn cli_evidence_must_be_a_bounded_regular_file() {
+    let run = copy_fixture("v1", "regular-input");
+    let stand = run.join("stand.json");
+    std::fs::remove_file(&stand).unwrap();
+    std::fs::create_dir(&stand).unwrap();
+    let output = ow(&["verify", s(&run)]);
+    assert_eq!(output.status.code(), Some(2), "{}", err(&output));
+    assert!(err(&output).contains("требуется обычный файл"));
+    assert!(!run.join("verdict.json").exists());
+
+    let output = ow(&["hash", s(&stand)]);
+    assert_eq!(output.status.code(), Some(2), "{}", err(&output));
+    assert!(err(&output).contains("требуется обычный файл"));
+
+    let oversized = run.join("oversized-tools.json");
+    std::fs::File::create(&oversized)
+        .unwrap()
+        .set_len(4 * 1024 * 1024 + 1)
+        .unwrap();
+    let output = ow(&["hash", s(&oversized)]);
+    assert_eq!(output.status.code(), Some(2), "{}", err(&output));
+    assert!(err(&output).contains("превышен предел"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_accepts_symlinks_to_regular_input_files() {
+    use std::os::unix::fs::symlink;
+
+    let run = copy_fixture("v1", "symlink-input");
+    let original = fixture("v1").join("tools_list.json");
+    let link = run.join("tools_list.json");
+    std::fs::remove_file(&link).unwrap();
+    symlink(&original, &link).unwrap();
+
+    let output = ow(&["verify", s(&run)]);
+    assert!(output.status.success(), "{}", err(&output));
+    let expected = ow(&["hash", s(&original)]);
+    let output = ow(&["hash", s(&link)]);
+    assert!(expected.status.success(), "{}", err(&expected));
+    assert!(output.status.success(), "{}", err(&output));
+    assert_eq!(output.stdout, expected.stdout);
 }
 
 #[test]
@@ -278,4 +330,35 @@ fn out_cannot_overwrite_run_input() {
         s(&b.join("stand.json")),
     ]);
     assert_eq!(o.status.code(), Some(2), "{}", err(&o));
+}
+
+#[cfg(unix)]
+#[test]
+fn out_cannot_replace_the_target_or_an_intermediate_input_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let run = copy_fixture("v1", "out-input-alias");
+    let input = run.join("stand.json");
+    let intermediate = run.join("stand-link.json");
+    let target = run.join("stand-original.json");
+    let original = std::fs::read(&input).unwrap();
+    std::fs::rename(&input, &target).unwrap();
+    symlink("stand-original.json", &intermediate).unwrap();
+    symlink("stand-link.json", &input).unwrap();
+
+    for output in [&intermediate, &target] {
+        let result = ow(&["verify", s(&run), "--out", s(output)]);
+        assert_eq!(result.status.code(), Some(2), "{}", err(&result));
+        assert!(err(&result).contains("входной файл"));
+    }
+    assert_eq!(
+        std::fs::read_link(&intermediate).unwrap(),
+        Path::new("stand-original.json")
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), original);
+
+    let report = run.join("other-report.json");
+    let result = ow(&["verify", s(&run), "--out", s(&report)]);
+    assert!(result.status.success(), "{}", err(&result));
+    assert_eq!(read_json(&report)["schema"], "openwitness.verdict/v1");
 }

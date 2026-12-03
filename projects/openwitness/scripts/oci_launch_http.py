@@ -14,7 +14,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 def read_token(path):
     if not stat.S_ISREG(path.stat().st_mode):
         raise ValueError("launch token must be a regular file")
-    with path.open("rb") as source:
+    # A non-regular file substituted after stat must not block token loading.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as source:
         mode = os.fstat(source.fileno()).st_mode
         if not stat.S_ISREG(mode) or mode & 0o077:
             raise ValueError("launch token must be a private regular file")
