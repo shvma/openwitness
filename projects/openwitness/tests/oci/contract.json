@@ -1,0 +1,32 @@
+{
+  "schema": "openwitness.effect-contract/v1",
+  "steps": [{"id": "write", "tool": "set_label", "arguments": {"label": "approved"}}],
+  "checks": [
+    {
+      "id": "fixture.label",
+      "step": "write",
+      "observer": "oci-reader",
+      "resource": "fixture-state",
+      "pointer": "/label",
+      "op": "equal",
+      "expected": "approved"
+    },
+    {
+      "id": "fixture.sandbox",
+      "step": "write",
+      "observer": "oci-reader",
+      "resource": "fixture-state",
+      "pointer": "/sandbox",
+      "op": "equal",
+      "expected": {
+        "non_root": true,
+        "no_new_privileges": true,
+        "all_capabilities_dropped": true,
+        "network_disabled": true,
+        "read_only_root": true,
+        "no_external_mounts": true,
+        "observer_and_signer_environment_absent": true
+      }
+    }
+  ]
+}

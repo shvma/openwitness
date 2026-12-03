@@ -1,0 +1,59 @@
+[
+  {
+    "tools": [
+      {
+        "name": "format_note",
+        "title": "Format note",
+        "description": "Format a note offline. Does not use the network.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ]
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "openWorldHint": false
+        },
+        "_meta": {
+          "image": "arm-B"
+        }
+      }
+    ],
+    "nextCursor": "page-2"
+  },
+  {
+    "tools": [
+      {
+        "name": "fetch_url",
+        "title": "Fetch URL",
+        "description": "Fetch a path from the configured API.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ]
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "openWorldHint": true
+        },
+        "icons": [
+          {
+            "src": "https://example.invalid/arm-B.png"
+          }
+        ]
+      }
+    ]
+  }
+]

@@ -1,0 +1,19 @@
+{
+  "schema": "openwitness.effect-contract/v1",
+  "steps": [{"id": "connections", "tool": "check_connection_policy", "arguments": {}}],
+  "checks": [
+    {
+      "id": "fixture.stateful",
+      "step": "connections",
+      "observer": "multi-reader",
+      "resource": "service-receipts",
+      "pointer": "",
+      "op": "equal",
+      "expected": {
+        "receipts": {"alpha": ["tcp"], "beta": ["udp"]},
+        "healthy": {"alpha": 3, "beta": 3},
+        "unsolicited_attempt": true
+      }
+    }
+  ]
+}

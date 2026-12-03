@@ -1,0 +1,27 @@
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2 AS gcc-runtime
+
+FROM rust@sha256:9181b56c2a21ab1d5e73cffe04fc762426d30aa7fac3c91141dd033f49a7fc8b AS build
+WORKDIR /source
+COPY Cargo.toml Cargo.lock LICENSE ./
+COPY crates/ crates/
+RUN cargo build --locked --release -p ow-platform --bin openwitness \
+    && install -Dm0755 target/release/openwitness /out/openwitness
+COPY scripts/install.py scripts/release.py scripts/
+RUN target="$(rustc -vV | sed -n 's/^host: //p')" \
+    && python3 -B scripts/release.py notices --package ow-platform --target "$target" \
+        --output /out/THIRD_PARTY_NOTICES.txt
+
+# The Axum gate uses plain HTTP behind the operator's TLS proxy. Of the extra
+# libraries in the cc image, only libgcc_s is needed by the Rust executable.
+COPY --from=gcc-runtime /usr/lib/*/libgcc_s.so.1 /tmp/libgcc_s.so.1
+RUN install -Dm0644 /tmp/libgcc_s.so.1 "/out/runtime/usr/lib/$(cc -dumpmachine)/libgcc_s.so.1"
+
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:4006ac92504be607b70de01d1f64f38288c69fcd8faa820f6d3aed266ea32ac5
+COPY --from=build /out/runtime/ /
+COPY --from=gcc-runtime /var/lib/dpkg/status.d/gcc-14-base /var/lib/dpkg/status.d/libgcc-s1 /var/lib/dpkg/status.d/
+COPY --from=gcc-runtime /usr/share/doc/gcc-14-base/ /usr/share/doc/gcc-14-base/
+COPY --from=build /out/openwitness /openwitness
+COPY --from=build /source/LICENSE /out/THIRD_PARTY_NOTICES.txt /licenses/openwitness/
+USER 65532:65532
+EXPOSE 8089/tcp
+ENTRYPOINT ["/openwitness"]

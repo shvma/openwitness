@@ -1,0 +1,9 @@
+{
+  "schema": "openwitness.scenario/v1",
+  "steps": [{
+    "id": "send",
+    "tool": "send_fixture_event",
+    "arguments": {},
+    "observe": [{"observer": "acl-reader", "resource": "acl-state"}]
+  }]
+}

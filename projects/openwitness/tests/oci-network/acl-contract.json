@@ -1,0 +1,22 @@
+{
+  "schema": "openwitness.effect-contract/v1",
+  "steps": [{"id": "send", "tool": "send_fixture_event", "arguments": {}}],
+  "checks": [
+    {
+      "id": "fixture.acl",
+      "step": "send",
+      "observer": "acl-reader",
+      "resource": "acl-state",
+      "pointer": "",
+      "op": "equal",
+      "expected": {
+        "allowed_tcp_arrived": true,
+        "allowed_udp_arrived": true,
+        "denied_port_arrived": false,
+        "denied_protocol_arrived": false,
+        "denied_address_arrived": false,
+        "listening_positive_controls": 4
+      }
+    }
+  ]
+}

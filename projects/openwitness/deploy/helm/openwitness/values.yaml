@@ -1,0 +1,24 @@
+image:
+  # Set an OCI repository followed by @sha256:<digest>.
+  reference: ""
+  pullPolicy: IfNotPresent
+
+catalog:
+  # Pre-create an immutable ConfigMap with catalog.json and its referenced files.
+  configMapName: ""
+  expectedSha256: ""
+
+fullnameOverride: ""
+replicaCount: 1
+
+networkPolicy:
+  # Each peer must identify pods. Add a namespaceSelector for cross-namespace clients.
+  ingressFrom: []
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi

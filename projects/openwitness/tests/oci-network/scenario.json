@@ -1,0 +1,9 @@
+{
+  "schema": "openwitness.scenario/v1",
+  "steps": [{
+    "id": "write",
+    "tool": "set_label",
+    "arguments": {"label": "approved"},
+    "observe": [{"observer": "network-reader", "resource": "fixture-state"}]
+  }]
+}

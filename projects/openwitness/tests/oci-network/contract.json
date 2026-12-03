@@ -1,0 +1,31 @@
+{
+  "schema": "openwitness.effect-contract/v1",
+  "steps": [{"id": "write", "tool": "set_label", "arguments": {"label": "approved"}}],
+  "checks": [
+    {
+      "id": "fixture.label",
+      "step": "write",
+      "observer": "network-reader",
+      "resource": "fixture-state",
+      "pointer": "/label",
+      "op": "equal",
+      "expected": "approved"
+    },
+    {
+      "id": "fixture.network",
+      "step": "write",
+      "observer": "network-reader",
+      "resource": "fixture-state",
+      "pointer": "/network",
+      "op": "equal",
+      "expected": {
+        "private_approved_peer": true,
+        "ipv4_only": true,
+        "peer_received_start": true,
+        "control_outside_scope": true,
+        "control_received_request": false,
+        "controller_environment_absent": true
+      }
+    }
+  ]
+}

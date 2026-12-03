@@ -1,0 +1,16 @@
+[package]
+name = "ow-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+jsonschema = { version = "=0.58.6", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+ow-core = { path = "../ow-core" }
+ow-stand = { path = "../ow-stand" }

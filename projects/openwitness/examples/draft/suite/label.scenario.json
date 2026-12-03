@@ -1,0 +1,16 @@
+{
+  "schema": "openwitness.scenario/v1",
+  "steps": [
+    {
+      "id": "create",
+      "tool": "create_draft",
+      "arguments": { "id": "draft-1", "title": "Review draft" }
+    },
+    {
+      "id": "label",
+      "tool": "set_label",
+      "arguments": { "id": "draft-1", "label": "reviewed" },
+      "observe": [{ "observer": "fixture-reader", "resource": "draft-1" }]
+    }
+  ]
+}

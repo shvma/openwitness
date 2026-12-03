@@ -1,0 +1,14 @@
+{
+  "clock": "CLOCK_MONOTONIC",
+  "server_cgroup_id": 30638,
+  "guard_ns": 200000000,
+  "sensor_classes": [
+    "connect",
+    "udp_send",
+    "egress_bytes",
+    "exec"
+  ],
+  "sensor_start_ns": 4999900000000,
+  "sensor_stop_ns": 5001400000000,
+  "lost_events": 0
+}

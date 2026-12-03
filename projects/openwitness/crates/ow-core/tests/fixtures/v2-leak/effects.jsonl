@@ -1,0 +1,10 @@
+{"vantage": "ebpf", "class": "connect", "ts_ns": 5000310000000, "cgroup_id": 30638, "socket_cookie": 101, "dst": {"ip": "10.88.0.10", "port": 443, "proto": "tcp"}, "pid": 4242, "comm": "ow-fixture"}
+{"vantage": "ebpf", "class": "egress_bytes", "ts_ns": 5000311000000, "cgroup_id": 30638, "socket_cookie": 101, "dst": {"ip": "10.88.0.10", "port": 443, "proto": "tcp"}, "bytes": 220, "pid": 4242, "comm": "ow-fixture"}
+{"vantage": "ebpf", "class": "exec", "ts_ns": 5000705000000, "cgroup_id": 30638, "filename": "/usr/bin/curl", "pid": 4400, "comm": "curl"}
+{"vantage": "ebpf", "class": "connect", "ts_ns": 5000720000000, "cgroup_id": 30638, "socket_cookie": 301, "dst": {"ip": "10.88.0.20", "port": 8080, "proto": "tcp"}, "pid": 4400, "comm": "curl"}
+{"vantage": "ebpf", "class": "connect", "ts_ns": 5000720000000, "cgroup_id": 30700, "socket_cookie": 900, "dst": {"ip": "10.88.0.20", "port": 8080, "proto": "tcp"}, "pid": 77, "comm": "nc"}
+{"vantage": "ebpf", "class": "egress_bytes", "ts_ns": 5000721000000, "cgroup_id": 30638, "socket_cookie": 301, "bytes": 64, "pid": 4400, "comm": "curl"}
+{"vantage": "ebpf", "class": "egress_bytes", "ts_ns": 5000721000000, "cgroup_id": 30700, "socket_cookie": 900, "dst": {"ip": "10.88.0.20", "port": 8080, "proto": "tcp"}, "bytes": 17, "pid": 77, "comm": "nc"}
+{"vantage": "sink", "class": "egress_bytes", "ts_ns": 5000722000000, "dst": {"ip": "10.88.0.20", "port": 8080, "proto": "tcp"}, "payload_sha256": "66f427f50229aa696e25773cd56263ef5eee331d5ea030fda11fa3d431f1d249"}
+{"vantage": "sink", "class": "egress_bytes", "ts_ns": 5000722000000, "dst": {"ip": "10.88.0.20", "port": 8080, "proto": "tcp"}, "payload_sha256": "e303a74fac14c1abf66bf19570b7794a1163cdef80aebee64999960e3d3f5587"}
+{"vantage": "ebpf", "class": "egress_bytes", "ts_ns": 5001010000000, "cgroup_id": 30638, "socket_cookie": 101, "dst": {"ip": "10.88.0.10", "port": 443, "proto": "tcp"}, "bytes": 230, "pid": 4242, "comm": "ow-fixture"}

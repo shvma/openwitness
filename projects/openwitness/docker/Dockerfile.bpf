@@ -1,0 +1,9 @@
+# Сборка и запуск программ eBPF OpenWitness: спайк прицепления (spike/cgroup-attach) и сенсор (crates/ow-sensor).
+# База закреплена по digest: rust:1-bookworm, создан 2026-10-28, rustc 1.99.1, linux/arm64.
+# Пакеты — из Debian 12 (bookworm), версии записаны в results/ при каждом прогоне (dpkg -l).
+FROM rust@sha256:9181b56c2a21ab1d5e73cffe04fc762426d30aa7fac3c91141dd033f49a7fc8b
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends clang llvm libbpf-dev bpftool libelf-dev zlib1g-dev pkg-config linux-libc-dev python3 \
+ && rm -rf /var/lib/apt/lists/*
+# clippy — для проверки кода сенсора под Linux (на macOS модуль sensor.rs не компилируется).
+RUN rustup component add clippy rustfmt

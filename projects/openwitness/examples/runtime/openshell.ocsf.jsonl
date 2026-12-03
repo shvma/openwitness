@@ -1,0 +1,2 @@
+{"class_uid":4002,"activity_id":1,"status_id":1,"metadata":{"correlation_uid":"8de364fe-9b80-4073-9275-05b24412f539"},"unmapped":{"http_event_kind":"decision","request_sequence":1}}
+{"class_uid":4002,"activity_id":1,"status_id":1,"metadata":{"correlation_uid":"8de364fe-9b80-4073-9275-05b24412f539"},"unmapped":{"http_event_kind":"middleware_invocation","request_sequence":2}}

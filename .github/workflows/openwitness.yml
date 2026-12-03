@@ -1,0 +1,99 @@
+name: OpenWitness
+
+on:
+  push:
+    paths:
+      - 'projects/openwitness/**'
+      - '.github/workflows/openwitness.yml'
+      - '.github/workflows/openwitness-release.yml'
+  pull_request:
+    paths:
+      - 'projects/openwitness/**'
+      - '.github/workflows/openwitness.yml'
+      - '.github/workflows/openwitness-release.yml'
+  workflow_dispatch:
+  schedule:
+    - cron: '41 5 * * 2'
+
+permissions:
+  contents: read
+
+jobs:
+  qualification:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: projects/openwitness
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.95.0 --profile minimal --no-self-update --component rustfmt --component clippy
+      - name: Format and lint
+        run: |
+          cargo +1.95.0 fmt --all -- --check
+          cargo +1.95.0 clippy --locked --workspace --exclude ow-sensor --all-targets -- -D warnings
+      - name: Run tests
+        run: |
+          cargo +1.95.0 test --locked --workspace --exclude ow-sensor
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s adapters/github-issue
+          python3 -B -m unittest discover -s tests/oci-network
+      - name: Build and verify releases offline
+        run: |
+          cargo +1.95.0 build --locked -p ow-platform -p ow-harness -p ow-fixture -p ow-stand
+          python3 adapters/github-issue/check_harness.py --bin-dir target/debug
+          python3 scripts/demo.py --output "${RUNNER_TEMP}/ow-demo"
+          python3 -B scripts/suite-demo.py --output "${RUNNER_TEMP}/ow-suite"
+      - name: Install and test the Python SDK
+        run: |
+          /usr/bin/python3.12 -m venv "${RUNNER_TEMP}/ow-sdk-env"
+          "${RUNNER_TEMP}/ow-sdk-env/bin/python" -m pip install --only-binary=:all: --no-deps \
+            --require-hashes -r scripts/python-build-requirements.txt
+          "${RUNNER_TEMP}/ow-sdk-env/bin/python" -m pip install --no-build-isolation --no-deps ./sdk/python
+          OPENWITNESS_TEST_BIN_DIR="$PWD/target/debug" \
+            "${RUNNER_TEMP}/ow-sdk-env/bin/python" -B -m unittest discover -s sdk/python/tests -v
+      - name: Validate release tooling and source export
+        run: |
+          python3 -B -m unittest discover -s tests/release
+          python3 -B scripts/export-public.py --output "${RUNNER_TEMP}/openwitness-source.tar.gz"
+      - name: Validate the Helm chart
+        run: |
+          cd "${RUNNER_TEMP}"
+          curl --fail --silent --show-error --location --max-time 60 \
+            https://get.helm.sh/helm-v4.3.2-linux-amd64.tar.gz --output ow-helm.tar.gz
+          printf '%s  %s\n' d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983 ow-helm.tar.gz | sha256sum --check --
+          tar -xzf ow-helm.tar.gz linux-amd64/helm
+          cd "$GITHUB_WORKSPACE/projects/openwitness"
+          "${RUNNER_TEMP}/linux-amd64/helm" lint --strict deploy/helm/openwitness \
+            --set-string "image.reference=ghcr.io/example/openwitness-gate@sha256:$(printf '%064d' 1)" \
+            --set-string catalog.configMapName=openwitness-catalog-fixture \
+            --set-string "catalog.expectedSha256=$(printf '%064d' 2)"
+          "${RUNNER_TEMP}/ow-sdk-env/bin/python" -m pip install --only-binary=:all: --no-deps \
+            --require-hashes -r scripts/python-ci-requirements.txt
+          OW_HELM="${RUNNER_TEMP}/linux-amd64/helm" \
+            "${RUNNER_TEMP}/ow-sdk-env/bin/python" -B -m unittest discover -s tests/delivery -p test_chart.py -v
+      - name: Upload demonstration evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openwitness-evidence
+          path: |
+            ${{ runner.temp }}/ow-demo/
+            ${{ runner.temp }}/ow-suite/
+  dependency-advisories:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the locked Rust dependencies
+        run: /usr/bin/python3.12 -B projects/openwitness/scripts/check-lockfile.py --output "$RUNNER_TEMP/ow-osv.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: openwitness-osv
+          path: ${{ runner.temp }}/ow-osv.json
+          if-no-files-found: warn

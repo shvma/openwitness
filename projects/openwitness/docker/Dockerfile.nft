@@ -1,0 +1,9 @@
+FROM rust@sha256:9181b56c2a21ab1d5e73cffe04fc762426d30aa7fac3c91141dd033f49a7fc8b AS builder
+COPY nft-events.c /src/nft-events.c
+RUN cc -std=c11 -O2 -Wall -Wextra -Werror -static -o /ow-nft-events /src/nft-events.c
+
+FROM alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+# Install the patched versions from the same signed Alpine 3.24 package branch.
+RUN apk add --no-cache nftables=1.1.6-r1 libcrypto3=3.5.9-r1 libssl3=3.5.9-r1 zlib=1.4-r0
+COPY --from=builder /ow-nft-events /usr/local/bin/ow-nft-events
+ENTRYPOINT ["/usr/sbin/nft"]

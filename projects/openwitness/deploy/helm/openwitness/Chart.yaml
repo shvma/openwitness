@@ -1,0 +1,6 @@
+apiVersion: v2
+name: openwitness
+description: Private OpenWitness decision API for evidence-based release admission
+type: application
+version: 0.0.1
+appVersion: "0.0.1"

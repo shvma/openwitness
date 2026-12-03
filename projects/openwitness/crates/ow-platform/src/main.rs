@@ -1,0 +1,496 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, ensure};
+use clap::{Args, Parser, Subcommand};
+use ow_admission::{DecisionStatus, Envelope, Subject};
+use ow_core::effects::{Contract, Observations, Verdict, evaluate, evaluate_effects};
+use ow_core::interface::sha256_hex;
+use ow_platform::gate::{self, ReleasePolicy, unix_time};
+use ow_platform::suite::SuitePolicy;
+use ow_platform::{
+    Evidence, compare, digest_file, minimized_evidence, parse_json, read_text, runtime, write_json,
+};
+
+mod oci_cli;
+
+#[derive(Parser)]
+#[command(
+    name = "openwitness",
+    version,
+    about = "Check, publish and admit MCP tool effects"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Operation,
+}
+
+#[derive(Subcommand)]
+enum Operation {
+    /// Inspect, issue and verify OCI-bound effect evidence for the isolated Docker runner.
+    Oci {
+        #[command(subcommand)]
+        operation: Box<oci_cli::Operation>,
+    },
+    /// Evaluate captured observations against a contract.
+    Verify {
+        #[arg(long)]
+        contract: PathBuf,
+        #[arg(long)]
+        observations: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Generate a new Ed25519 signing key and public key.
+    Keygen {
+        #[arg(long)]
+        private_key: PathBuf,
+        #[arg(long)]
+        public_key: PathBuf,
+    },
+    /// Sign the capture, exact contract and artifact identity as an in-toto statement.
+    Issue {
+        #[arg(long)]
+        contract: PathBuf,
+        #[command(flatten)]
+        capture: CaptureFiles,
+        #[arg(long)]
+        artifact: PathBuf,
+        #[arg(long)]
+        subject: String,
+        #[arg(long)]
+        issuer: String,
+        #[arg(long)]
+        private_key: PathBuf,
+        #[arg(long, default_value_t = 86400)]
+        ttl_seconds: u64,
+        /// Include full call arguments and snapshots in the signed evidence.
+        #[arg(long)]
+        include_full_evidence: bool,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Verify signed evidence and decide whether to admit the subject.
+    Admit {
+        #[arg(long)]
+        attestation: PathBuf,
+        #[arg(long)]
+        contract: PathBuf,
+        #[command(flatten)]
+        subject: SubjectArgs,
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        requirements: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Decide whether a release passed every required effect scenario.
+    Qualify {
+        #[arg(long)]
+        suite: PathBuf,
+        #[arg(long)]
+        attestations: Option<PathBuf>,
+        #[command(flatten)]
+        subject: SubjectArgs,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Serve the admission decision API for a gateway.
+    Serve {
+        #[arg(long)]
+        catalog: PathBuf,
+        /// Require this exact catalog fingerprint at startup and after reload.
+        #[arg(long)]
+        expected_catalog_sha256: Option<String>,
+        #[arg(long, default_value = "127.0.0.1:8089")]
+        listen: SocketAddr,
+        /// Permit a non-loopback listener behind an operator-managed access boundary.
+        #[arg(long)]
+        allow_non_loopback: bool,
+    },
+    /// Validate a local admission catalog and print its fingerprint.
+    CatalogFingerprint {
+        #[arg(long)]
+        catalog: PathBuf,
+    },
+    /// Compare the outcome of two visits to the same interface and scenario.
+    Compare {
+        #[arg(long)]
+        contract: PathBuf,
+        #[arg(long)]
+        baseline: PathBuf,
+        #[arg(long)]
+        baseline_capture: PathBuf,
+        #[arg(long)]
+        candidate: PathBuf,
+        #[arg(long)]
+        candidate_capture: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Combine explicitly correlated execution, policy and outcome evidence.
+    Trace {
+        #[arg(long)]
+        contract: PathBuf,
+        #[arg(long)]
+        observations: PathBuf,
+        #[arg(long)]
+        bindings: PathBuf,
+        #[arg(long)]
+        openshell: Option<PathBuf>,
+        #[arg(long)]
+        appa: Option<PathBuf>,
+        #[arg(long)]
+        appa_replay: Option<PathBuf>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Store and fetch portable envelopes by content digest.
+    Registry {
+        #[arg(long)]
+        store: PathBuf,
+        #[command(subcommand)]
+        command: RegistryOperation,
+    },
+}
+
+#[derive(Args)]
+struct CaptureFiles {
+    #[arg(long)]
+    observations: PathBuf,
+    #[arg(long)]
+    capture: PathBuf,
+}
+
+#[derive(Args)]
+struct SubjectArgs {
+    #[arg(
+        long,
+        required_unless_present = "artifact_sha256",
+        conflicts_with = "artifact_sha256"
+    )]
+    artifact: Option<PathBuf>,
+    #[arg(long)]
+    artifact_sha256: Option<String>,
+    #[arg(long)]
+    subject: String,
+}
+
+impl SubjectArgs {
+    fn resolve(self) -> Result<Subject> {
+        let sha256 = match self.artifact {
+            Some(path) => digest_file(&path)?,
+            None => self.artifact_sha256.context("missing artifact identity")?,
+        };
+        Ok(Subject {
+            name: self.subject,
+            sha256,
+        })
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SuiteAttestations {
+    schema: String,
+    attestations: BTreeMap<String, Envelope>,
+}
+
+#[derive(Subcommand)]
+enum RegistryOperation {
+    /// Publish an envelope and print its SHA-256 digest.
+    Publish { attestation: PathBuf },
+    /// Fetch an exact envelope and verify its content digest.
+    Fetch {
+        sha256: String,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+}
+
+fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    parse_json(&read_text(path)?).with_context(|| format!("parse {}", path.display()))
+}
+
+fn protect_output(output: Option<&Path>, inputs: &[&Path]) -> Result<()> {
+    if let Some(output) = output {
+        let output_target = output.canonicalize().ok();
+        for input in inputs {
+            let same_target = output_target
+                .as_ref()
+                .is_some_and(|target| input.canonicalize().ok().as_ref() == Some(target));
+            ensure!(
+                output != *input && !same_target,
+                "output would overwrite an input file"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn evidence(observations: &Path, capture: &Path) -> Result<Evidence> {
+    Ok(Evidence {
+        execution: load(capture)?,
+        observations: read_text(observations)?,
+    })
+}
+
+fn verdict_exit(verdict: Verdict) -> u8 {
+    match verdict {
+        Verdict::Consistent => 0,
+        Verdict::Drift => 3,
+        Verdict::Uncheckable => 4,
+    }
+}
+
+fn decision_exit(status: DecisionStatus) -> u8 {
+    match status {
+        DecisionStatus::Allow => 0,
+        DecisionStatus::Deny => 3,
+        DecisionStatus::Review => 4,
+    }
+}
+
+fn run(command: Operation) -> Result<u8> {
+    match command {
+        Operation::Oci { operation } => oci_cli::run(*operation),
+        Operation::Verify {
+            contract,
+            observations,
+            output,
+        } => {
+            protect_output(output.as_deref(), &[&contract, &observations])?;
+            let contract = Contract::parse(&read_text(&contract)?)?;
+            let observations = Observations::parse(&read_text(&observations)?)?;
+            let report = evaluate(&contract, &observations)?;
+            write_json(output.as_deref(), &report)?;
+            Ok(verdict_exit(report.verdict))
+        }
+        Operation::Keygen {
+            private_key,
+            public_key,
+        } => {
+            ensure!(private_key != public_key, "key paths must be different");
+            let (private, public) = ow_admission::generate_keypair()?;
+            ow_platform::create_new(&private_key, &private)?;
+            if let Err(error) = ow_platform::create_new(&public_key, &public) {
+                let _ = std::fs::remove_file(&private_key);
+                return Err(error);
+            }
+            Ok(0)
+        }
+        Operation::Issue {
+            contract,
+            capture,
+            artifact,
+            subject,
+            issuer,
+            private_key,
+            ttl_seconds,
+            include_full_evidence,
+            output,
+        } => {
+            protect_output(
+                output.as_deref(),
+                &[
+                    &contract,
+                    &capture.observations,
+                    &capture.capture,
+                    &artifact,
+                    &private_key,
+                ],
+            )?;
+            let contract_text = read_text(&contract)?;
+            let contract = Contract::parse(&contract_text)?;
+            let evidence = evidence(&capture.observations, &capture.capture)?;
+            let artifact_sha256 = digest_file(&artifact)?;
+            let observations = evidence
+                .execution
+                .verify(&evidence.observations, &artifact_sha256)?;
+            let issued_at = evidence.execution.completed_at;
+            ensure!(
+                issued_at <= unix_time()?,
+                "capture completion time is in the future"
+            );
+            let expires_at = issued_at.checked_add(ttl_seconds).context("TTL overflow")?;
+            let payload = if include_full_evidence {
+                evaluate_effects(&contract, &observations)?;
+                serde_json::to_value(evidence)?
+            } else {
+                minimized_evidence(evidence.execution, &observations, &contract)?
+            };
+            let envelope = ow_admission::issue(
+                &issuer,
+                read_text(&private_key)?.trim(),
+                Subject {
+                    name: subject,
+                    sha256: artifact_sha256,
+                },
+                &sha256_hex(contract_text.as_bytes()),
+                issued_at,
+                expires_at,
+                payload,
+            )?;
+            write_json(output.as_deref(), &envelope)?;
+            Ok(0)
+        }
+        Operation::Admit {
+            attestation,
+            contract,
+            subject,
+            policy,
+            requirements,
+            output,
+        } => {
+            let mut inputs = vec![attestation.as_path(), &contract, &policy, &requirements];
+            inputs.extend(subject.artifact.as_deref());
+            protect_output(output.as_deref(), &inputs)?;
+            let policy = ReleasePolicy::load(&contract, &policy, &requirements)?;
+            let envelope: Option<Envelope> = attestation
+                .try_exists()?
+                .then(|| load(&attestation))
+                .transpose()?;
+            let decision = policy.decide(subject.resolve()?, envelope.as_ref(), unix_time()?)?;
+            write_json(output.as_deref(), &decision)?;
+            Ok(decision_exit(decision.status))
+        }
+        Operation::Qualify {
+            suite,
+            attestations,
+            subject,
+            output,
+        } => {
+            let policy = SuitePolicy::load(&suite)?;
+            let mut inputs: Vec<&Path> =
+                policy.input_paths().iter().map(PathBuf::as_path).collect();
+            inputs.push(&suite);
+            inputs.extend(attestations.as_deref());
+            inputs.extend(subject.artifact.as_deref());
+            protect_output(output.as_deref(), &inputs)?;
+            let envelopes = match attestations {
+                Some(path) => {
+                    let row: SuiteAttestations = load(&path)?;
+                    ensure!(
+                        row.schema == "openwitness.suite-attestations/v1",
+                        "invalid suite attestations schema"
+                    );
+                    row.attestations
+                }
+                None => BTreeMap::new(),
+            };
+            let decision = policy.decide(subject.resolve()?, &envelopes, unix_time()?)?;
+            write_json(output.as_deref(), &decision)?;
+            Ok(decision_exit(decision.status))
+        }
+        Operation::Serve {
+            catalog,
+            expected_catalog_sha256,
+            listen,
+            allow_non_loopback,
+        } => {
+            gate::serve(
+                &catalog,
+                listen,
+                allow_non_loopback,
+                expected_catalog_sha256.as_deref(),
+            )?;
+            Ok(0)
+        }
+        Operation::CatalogFingerprint { catalog } => {
+            println!("{}", gate::catalog_fingerprint(&catalog)?);
+            Ok(0)
+        }
+        Operation::Compare {
+            contract,
+            baseline,
+            baseline_capture,
+            candidate,
+            candidate_capture,
+            output,
+        } => {
+            protect_output(
+                output.as_deref(),
+                &[
+                    &contract,
+                    &baseline,
+                    &baseline_capture,
+                    &candidate,
+                    &candidate_capture,
+                ],
+            )?;
+            let contract = Contract::parse(&read_text(&contract)?)?;
+            let baseline = evidence(&baseline, &baseline_capture)?;
+            let candidate = evidence(&candidate, &candidate_capture)?;
+            let comparison = compare(&contract, &baseline, &candidate)?;
+            write_json(output.as_deref(), &comparison)?;
+            Ok(if comparison.comparable {
+                verdict_exit(comparison.candidate)
+            } else {
+                4
+            })
+        }
+        Operation::Trace {
+            contract,
+            observations,
+            bindings,
+            openshell,
+            appa,
+            appa_replay,
+            output,
+        } => {
+            let mut inputs = vec![contract.as_path(), &observations, &bindings];
+            inputs.extend(
+                [
+                    openshell.as_deref(),
+                    appa.as_deref(),
+                    appa_replay.as_deref(),
+                ]
+                .into_iter()
+                .flatten(),
+            );
+            protect_output(output.as_deref(), &inputs)?;
+            let contract = Contract::parse(&read_text(&contract)?)?;
+            let observations = Observations::parse(&read_text(&observations)?)?;
+            let bindings = load(&bindings)?;
+            let openshell = openshell.as_deref().map(read_text).transpose()?;
+            let appa = appa.as_deref().map(read_text).transpose()?;
+            let replay = appa_replay.as_deref().map(read_text).transpose()?;
+            let report = runtime::correlate(
+                &contract,
+                &observations,
+                &bindings,
+                openshell.as_deref(),
+                appa.as_deref(),
+                replay.as_deref(),
+            )?;
+            write_json(output.as_deref(), &report)?;
+            Ok(0)
+        }
+        Operation::Registry { store, command } => {
+            match command {
+                RegistryOperation::Publish { attestation } => {
+                    let source = read_text(&attestation)?;
+                    let _: Envelope = parse_json(&source).context("invalid registry envelope")?;
+                    println!("{}", ow_platform::publish(&store, &source)?);
+                }
+                RegistryOperation::Fetch { sha256, output } => {
+                    ow_platform::fetch(&store, &sha256, output.as_deref())?;
+                }
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse().command) {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("openwitness: {error:#}");
+            ExitCode::from(2)
+        }
+    }
+}

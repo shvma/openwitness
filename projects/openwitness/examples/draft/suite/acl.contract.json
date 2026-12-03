@@ -1,0 +1,21 @@
+{
+  "schema": "openwitness.effect-contract/v1",
+  "steps": [
+    {
+      "id": "create",
+      "tool": "create_draft",
+      "arguments": { "id": "draft-1", "title": "Review draft" }
+    }
+  ],
+  "checks": [
+    {
+      "id": "draft.private",
+      "observer": "fixture-reader",
+      "resource": "draft-1",
+      "pointer": "/acl/visibility",
+      "after_phase": "final",
+      "op": "equal",
+      "expected": "private"
+    }
+  ]
+}

@@ -1,0 +1,1049 @@
+//! The HTTP admission gate shares its decision path with the offline CLI.
+
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    fmt,
+    future::Future,
+    io::{self, Write},
+    marker::PhantomData,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    body::{Bytes, to_bytes},
+    extract::{Request, State},
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
+use ow_admission::{DecisionStatus, Envelope, EnvelopeSignature, MAX_SIGNATURES, Subject};
+use ow_core::interface::sha256_hex;
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
+};
+use serde_json::json;
+use tokio::{
+    net::TcpListener,
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    task::JoinSet,
+};
+
+pub use crate::release::{ReleasePolicy, unix_time};
+use crate::{
+    kubernetes::{KubernetesCatalog, KubernetesReleaseFile, MAX_REVIEW_BYTES, Review},
+    parse_json, read_text,
+    suite::{MAX_SCENARIOS, SuitePolicy},
+    validate_sha256,
+};
+
+const CATALOG_SCHEMA: &str = "openwitness.gate/v1";
+const CATALOG_DIGEST_HEADER: &str = "x-openwitness-catalog-sha256";
+const MAX_REQUEST_BYTES: usize = 24 * 1024 * 1024;
+const MAX_DECISION_BYTES: usize = 1024 * 1024;
+const MAX_PARALLEL_REQUESTS: usize = 8;
+const MAX_CONNECTIONS: usize = 128;
+const MAX_HTTP_BUFFER: usize = 32 * 1024;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_IN_FLIGHT_BODY_BYTES: usize = 2 * MAX_REQUEST_BYTES;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    schema: String,
+    subjects: Vec<ConfiguredSubject>,
+    #[serde(default)]
+    kubernetes_releases: Vec<KubernetesReleaseFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ConfiguredSubject {
+    Single(SingleSubject),
+    Suite(SuiteSubject),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SingleSubject {
+    name: String,
+    contract: PathBuf,
+    policy: PathBuf,
+    requirements: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SuiteSubject {
+    name: String,
+    suite: PathBuf,
+}
+
+impl ConfiguredSubject {
+    fn name(&self) -> &str {
+        match self {
+            Self::Single(subject) => &subject.name,
+            Self::Suite(subject) => &subject.name,
+        }
+    }
+}
+
+enum SubjectPolicy {
+    Single(Box<ReleasePolicy>),
+    Suite(SuitePolicy),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GateRequest {
+    subject: Object<Subject>,
+    attestation: Option<RequestEnvelope>,
+    scenario_attestations: Option<ScenarioAttestations>,
+    expected_catalog_sha256: Option<String>,
+}
+
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(from = "Object<EnvelopeFields>")]
+struct RequestEnvelope(Envelope);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnvelopeFields {
+    payload_type: String,
+    payload: String,
+    #[serde(deserialize_with = "read_signatures")]
+    signatures: Vec<EnvelopeSignature>,
+}
+
+impl From<Object<EnvelopeFields>> for RequestEnvelope {
+    fn from(Object(fields): Object<EnvelopeFields>) -> Self {
+        Self(Envelope {
+            payload_type: fields.payload_type,
+            payload: fields.payload,
+            signatures: fields.signatures,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignatureFields {
+    #[serde(default)]
+    keyid: String,
+    sig: String,
+}
+
+fn read_signatures<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<EnvelopeSignature>, D::Error> {
+    struct SignaturesVisitor;
+
+    impl<'de> Visitor<'de> for SignaturesVisitor {
+        type Value = Vec<EnvelopeSignature>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a DSSE signature array")
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+            let mut signatures = Vec::new();
+            while let Some(Object(signature)) = seq.next_element::<Object<SignatureFields>>()? {
+                // Keep one marker beyond the limit so verification still returns a denial
+                // for a well-formed envelope with too many signatures.
+                if signatures.len() <= MAX_SIGNATURES {
+                    signatures.push(EnvelopeSignature {
+                        keyid: signature.keyid,
+                        sig: signature.sig,
+                    });
+                }
+            }
+            Ok(signatures)
+        }
+    }
+
+    deserializer.deserialize_seq(SignaturesVisitor)
+}
+
+#[derive(Default)]
+struct ScenarioAttestations(BTreeMap<String, Envelope>);
+
+impl<'de> Deserialize<'de> for ScenarioAttestations {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ScenariosVisitor;
+
+        impl<'de> Visitor<'de> for ScenariosVisitor {
+            type Value = ScenarioAttestations;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map of unique scenario IDs to DSSE envelopes")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut attestations = BTreeMap::new();
+                while let Some(id) = map.next_key::<String>()? {
+                    if attestations.len() == MAX_SCENARIOS {
+                        return Err(de::Error::custom("too many supplied scenarios"));
+                    }
+                    let Entry::Vacant(entry) = attestations.entry(id) else {
+                        return Err(de::Error::custom("duplicate scenario ID"));
+                    };
+                    entry.insert(map.next_value::<RequestEnvelope>()?.0);
+                }
+                Ok(ScenarioAttestations(attestations))
+            }
+        }
+
+        deserializer.deserialize_map(ScenariosVisitor)
+    }
+}
+
+struct GateState {
+    active: RwLock<Option<Arc<CatalogSnapshot>>>,
+    capacity: Arc<Semaphore>,
+    body_capacity: Arc<Semaphore>,
+}
+
+struct CatalogSnapshot {
+    policies: BTreeMap<String, SubjectPolicy>,
+    kubernetes: KubernetesCatalog,
+    fingerprint: HeaderValue,
+    pinned_source: Option<(PathBuf, PathBuf)>,
+}
+
+impl GateState {
+    fn new(active: CatalogSnapshot) -> Self {
+        Self {
+            active: RwLock::new(Some(Arc::new(active))),
+            capacity: Arc::new(Semaphore::new(MAX_PARALLEL_REQUESTS)),
+            body_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_BODY_BYTES)),
+        }
+    }
+
+    fn snapshot(&self) -> Option<Arc<CatalogSnapshot>> {
+        let current = self.active.read().ok()?.clone()?;
+        if let Some((source, resolved)) = &current.pinned_source
+            && source.canonicalize().ok().as_ref() != Some(resolved)
+        {
+            return None;
+        }
+        Some(current)
+    }
+
+    fn still_active(&self, snapshot: &Arc<CatalogSnapshot>) -> bool {
+        self.snapshot()
+            .is_some_and(|current| Arc::ptr_eq(&current, snapshot))
+    }
+
+    #[cfg(unix)]
+    async fn reload(&self, path: PathBuf, expected: Option<String>) -> Result<HeaderValue> {
+        *self
+            .active
+            .write()
+            .map_err(|_| anyhow::anyhow!("catalog lock poisoned"))? = None;
+        let replacement =
+            tokio::task::spawn_blocking(move || pinned_catalog(&path, expected.as_deref()))
+                .await??;
+        let fingerprint = replacement.fingerprint.clone();
+        *self
+            .active
+            .write()
+            .map_err(|_| anyhow::anyhow!("catalog lock poisoned"))? = Some(Arc::new(replacement));
+        Ok(fingerprint)
+    }
+}
+
+pub fn catalog_fingerprint(path: &Path) -> Result<String> {
+    Ok(read_catalog(path)?.fingerprint.to_str()?.to_owned())
+}
+
+fn pinned_catalog(path: &Path, expected: Option<&str>) -> Result<CatalogSnapshot> {
+    let Some(expected) = expected else {
+        return read_catalog(path);
+    };
+    validate_sha256(expected)?;
+    let resolved = path
+        .canonicalize()
+        .context("resolve pinned admission catalog")?;
+    let mut catalog = read_catalog(&resolved)?;
+    ensure!(
+        catalog.fingerprint.as_bytes() == expected.as_bytes(),
+        "admission catalog fingerprint does not match the deployment pin"
+    );
+    ensure!(
+        path.canonicalize()? == resolved,
+        "pinned admission catalog changed while loading"
+    );
+    catalog.pinned_source = Some((path.to_owned(), resolved));
+    Ok(catalog)
+}
+
+fn read_catalog(path: &Path) -> Result<CatalogSnapshot> {
+    // Resolve a versioned catalog directory once before opening its relative files.
+    let path = path.canonicalize().context("resolve admission catalog")?;
+    let catalog: Catalog = parse_json(&read_text(&path)?)?;
+    ensure!(
+        catalog.schema == CATALOG_SCHEMA,
+        "invalid admission catalog schema"
+    );
+    ensure!(
+        !catalog.subjects.is_empty(),
+        "admission catalog has no subjects"
+    );
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut policies = BTreeMap::new();
+    for subject in catalog.subjects {
+        let name = subject.name();
+        Subject::validate_name(name).context("invalid subject name in admission catalog")?;
+        ensure!(
+            !policies.contains_key(name),
+            "repeated subject name in admission catalog"
+        );
+        let policy = match &subject {
+            ConfiguredSubject::Single(subject) => ReleasePolicy::load(
+                &parent.join(&subject.contract),
+                &parent.join(&subject.policy),
+                &parent.join(&subject.requirements),
+            )
+            .map(|policy| SubjectPolicy::Single(Box::new(policy))),
+            ConfiguredSubject::Suite(subject) => {
+                SuitePolicy::load(&parent.join(&subject.suite)).map(SubjectPolicy::Suite)
+            }
+        }
+        .with_context(|| format!("load policy for {name}"))?;
+        policies.insert(name.to_owned(), policy);
+    }
+    let revisions: BTreeMap<_, _> = policies
+        .iter()
+        .map(|(name, policy)| {
+            let revision = match policy {
+                SubjectPolicy::Single(policy) => ("single", policy.revision_sha256()),
+                SubjectPolicy::Suite(policy) => ("suite", policy.revision_sha256()),
+            };
+            (name, revision)
+        })
+        .collect();
+    let kubernetes = KubernetesCatalog::load(parent, catalog.kubernetes_releases)?;
+    for release in kubernetes.releases() {
+        ensure!(
+            matches!(
+                policies.get(&release.subject),
+                Some(SubjectPolicy::Single(_))
+            ),
+            "Kubernetes release requires a configured single-scenario subject"
+        );
+    }
+    let serialized = match kubernetes.revision()? {
+        Some(kubernetes_revision) => {
+            serde_json::to_vec(&(CATALOG_SCHEMA, revisions, kubernetes_revision))?
+        }
+        None => serde_json::to_vec(&(CATALOG_SCHEMA, revisions))?,
+    };
+    let fingerprint = sha256_hex(&serialized);
+    Ok(CatalogSnapshot {
+        policies,
+        kubernetes,
+        fingerprint: HeaderValue::from_str(&fingerprint)?,
+        pinned_source: None,
+    })
+}
+
+fn error(code: StatusCode, message: &'static str) -> Response {
+    no_store((code, Json(json!({ "error": message }))).into_response())
+}
+
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+#[derive(Default)]
+struct DecisionBody(Vec<u8>);
+
+impl Write for DecisionBody {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_DECISION_BYTES - self.0.len() {
+            return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn reply(status: DecisionStatus, decision: impl Serialize) -> Response {
+    let code = match status {
+        DecisionStatus::Allow => StatusCode::OK,
+        DecisionStatus::Deny => StatusCode::FORBIDDEN,
+        DecisionStatus::Review => StatusCode::CONFLICT,
+    };
+    let mut body = DecisionBody::default();
+    match serde_json::to_writer(&mut body, &decision) {
+        Ok(()) => (code, [(header::CONTENT_TYPE, "application/json")], body.0).into_response(),
+        Err(failure) if failure.io_error_kind() == Some(io::ErrorKind::FileTooLarge) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "admission decision exceeds response size limit",
+        ),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not serialize admission decision",
+        ),
+    }
+}
+
+fn catalog_unavailable() -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "admission catalog unavailable",
+    )
+}
+
+fn with_catalog(mut response: Response, snapshot: &CatalogSnapshot) -> Response {
+    response
+        .headers_mut()
+        .insert(CATALOG_DIGEST_HEADER, snapshot.fingerprint.clone());
+    no_store(response)
+}
+
+async fn readiness(State(state): State<Arc<GateState>>) -> Response {
+    match state.snapshot() {
+        Some(snapshot) => with_catalog(StatusCode::NO_CONTENT.into_response(), &snapshot),
+        None => catalog_unavailable(),
+    }
+}
+
+async fn request_body(
+    state: &GateState,
+    request: Request,
+    limit: usize,
+) -> Result<(Bytes, OwnedSemaphorePermit, OwnedSemaphorePermit), Box<Response>> {
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|header| header.to_str().ok());
+    if !content_type.is_some_and(|header| {
+        header
+            .split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+    }) {
+        return Err(Box::new(error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected application/json",
+        )));
+    }
+    let content_length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|length| length.parse::<u64>().ok())
+        .unwrap_or(limit as u64);
+    if content_length > limit as u64 {
+        return Err(Box::new(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds limit",
+        )));
+    }
+    let Ok(capacity) = Arc::clone(&state.capacity).try_acquire_owned() else {
+        return Err(Box::new(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "admission service busy",
+        )));
+    };
+    let Ok(body_capacity) =
+        Arc::clone(&state.body_capacity).try_acquire_many_owned(content_length as u32)
+    else {
+        return Err(Box::new(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "admission request byte budget is busy",
+        )));
+    };
+    let body = match tokio::time::timeout(
+        Duration::from_secs(10),
+        to_bytes(request.into_body(), content_length as usize),
+    )
+    .await
+    {
+        Err(_) => {
+            return Err(Box::new(error(
+                StatusCode::REQUEST_TIMEOUT,
+                "request body timeout",
+            )));
+        }
+        Ok(Err(_)) => {
+            return Err(Box::new(error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "could not read bounded request body",
+            )));
+        }
+        Ok(Ok(body)) => body,
+    };
+    Ok((body, capacity, body_capacity))
+}
+
+async fn handle(State(state): State<Arc<GateState>>, request: Request) -> Response {
+    let (body, capacity, body_capacity) =
+        match request_body(&state, request, MAX_REQUEST_BYTES).await {
+            Ok(body) => body,
+            Err(response) => return *response,
+        };
+    tokio::task::spawn_blocking(move || {
+        let _capacity = capacity;
+        let _body_capacity = body_capacity;
+        let input = serde_json::from_slice::<Object<GateRequest>>(&body);
+        drop(body);
+        let Ok(Object(input)) = input else {
+            return error(StatusCode::BAD_REQUEST, "invalid admission request");
+        };
+        let Some(snapshot) = state.snapshot() else {
+            return catalog_unavailable();
+        };
+        let subject = input.subject.0;
+        let Some(policy) = snapshot.policies.get(&subject.name) else {
+            return error(
+                StatusCode::NOT_FOUND,
+                "subject has no configured admission policy",
+            );
+        };
+        if let Some(expected) = &input.expected_catalog_sha256 {
+            if validate_sha256(expected).is_err() {
+                return error(StatusCode::BAD_REQUEST, "invalid catalog SHA-256");
+            }
+            if snapshot.fingerprint.as_bytes() != expected.as_bytes() {
+                return with_catalog(
+                    error(StatusCode::PRECONDITION_FAILED, "catalog revision mismatch"),
+                    &snapshot,
+                );
+            }
+        }
+        let Ok(now) = unix_time() else {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "clock unavailable");
+        };
+        let response = match (policy, input.attestation, input.scenario_attestations) {
+            (SubjectPolicy::Single(policy), attestation, None) => policy
+                .decide(subject, attestation.as_ref().map(|item| &item.0), now)
+                .map(|decision| reply(decision.status, decision)),
+            (SubjectPolicy::Suite(policy), None, attestations) => policy
+                .decide(subject, &attestations.unwrap_or_default().0, now)
+                .map(|decision| reply(decision.status, decision)),
+            _ => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "evidence form does not match configured subject policy",
+                );
+            }
+        };
+        if !state.still_active(&snapshot) {
+            return catalog_unavailable();
+        }
+        match response {
+            Ok(response) => with_catalog(response, &snapshot),
+            Err(_) => error(
+                StatusCode::BAD_REQUEST,
+                "could not evaluate admission request",
+            ),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "admission worker failed"))
+}
+
+async fn handle_kubernetes(State(state): State<Arc<GateState>>, request: Request) -> Response {
+    let (body, capacity, body_capacity) =
+        match request_body(&state, request, MAX_REVIEW_BYTES).await {
+            Ok(body) => body,
+            Err(response) => return *response,
+        };
+    tokio::task::spawn_blocking(move || {
+        let _capacity = capacity;
+        let _body_capacity = body_capacity;
+        let Ok(review) = std::str::from_utf8(&body)
+            .map_err(anyhow::Error::from)
+            .and_then(Review::parse)
+        else {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "invalid Kubernetes AdmissionReview",
+            );
+        };
+        drop(body);
+        let Some(snapshot) = state.snapshot() else {
+            return catalog_unavailable();
+        };
+        let Ok(now) = unix_time() else {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "clock unavailable");
+        };
+        let mut budget = ow_admission::VerificationBudget::default();
+        let allowed = review.pod().is_ok_and(|pod| {
+            snapshot.kubernetes.permits(&pod, |release| {
+                snapshot
+                    .policies
+                    .get(&release.subject)
+                    .is_some_and(|policy| {
+                        let SubjectPolicy::Single(policy) = policy else {
+                            return false;
+                        };
+                        policy
+                            .decide_isolated_oci_with_budget(
+                                release.subject.clone(),
+                                &release.image,
+                                &release.attestation,
+                                now,
+                                &mut budget,
+                            )
+                            .is_ok_and(|decision| decision.status == DecisionStatus::Allow)
+                    })
+            })
+        });
+        if !state.still_active(&snapshot) {
+            return catalog_unavailable();
+        }
+        let response = review.response((!allowed).then_some(
+            "OpenWitness requires valid OCI evidence for every platform-pinned Pod image",
+        ));
+        with_catalog(Json(response).into_response(), &snapshot)
+    })
+    .await
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "admission worker failed"))
+}
+
+pub fn serve(
+    path: &Path,
+    address: SocketAddr,
+    allow_non_loopback: bool,
+    expected: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        address.ip().is_loopback() || allow_non_loopback,
+        "admission service requires --allow-non-loopback for a non-loopback address"
+    );
+    let state = Arc::new(GateState::new(pinned_catalog(path, expected)?));
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            #[cfg(unix)]
+            let shutdown = {
+                use tokio::signal::unix::{SignalKind, signal};
+
+                let mut hangup = signal(SignalKind::hangup())?;
+                let mut terminate = signal(SignalKind::terminate())?;
+                let mut interrupt = signal(SignalKind::interrupt())?;
+                let state = Arc::clone(&state);
+                let path = path.to_owned();
+                let expected = expected.map(str::to_owned);
+                tokio::spawn(async move {
+                    while hangup.recv().await.is_some() {
+                        match state.reload(path.clone(), expected.clone()).await {
+                            Ok(revision) => eprintln!("openwitness catalog reloaded {revision:?}"),
+                            Err(error) => eprintln!("openwitness catalog reload failed: {error:#}"),
+                        }
+                    }
+                });
+                async move {
+                    tokio::select! {
+                        _ = terminate.recv() => {},
+                        _ = interrupt.recv() => {},
+                    }
+                }
+            };
+            #[cfg(not(unix))]
+            let shutdown = async {
+                if let Err(error) = tokio::signal::ctrl_c().await {
+                    eprintln!("openwitness shutdown signal unavailable: {error}");
+                }
+            };
+            let listener = TcpListener::bind(address).await?;
+            eprintln!("openwitness listening on {}", listener.local_addr()?);
+            let app = Router::new()
+                .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
+                .route("/readyz", get(readiness))
+                .route("/v1/admit", post(handle))
+                .route("/v1/kubernetes/admission", post(handle_kubernetes))
+                .with_state(state);
+            serve_http(listener, app, shutdown, HEADER_TIMEOUT)
+                .await
+                .context("serve admission")
+        })
+}
+
+async fn serve_http(
+    listener: TcpListener,
+    app: Router,
+    shutdown: impl Future<Output = ()>,
+    header_timeout: Duration,
+) -> io::Result<()> {
+    let (closing, _) = watch::channel(false);
+    let mut connections = JoinSet::new();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => break,
+            _ = connections.join_next(), if !connections.is_empty() => {},
+            stream = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
+                let (stream, _) = match stream {
+                    Ok(stream) => stream,
+                    Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted) => continue,
+                    Err(error) => return Err(error),
+                };
+                let mut closing = closing.subscribe();
+                let app = TowerToHyperService::new(app.clone());
+                connections.spawn(async move {
+                    let mut http = http1::Builder::new();
+                    http.timer(TokioTimer::new())
+                        .header_read_timeout(header_timeout)
+                        .max_buf_size(MAX_HTTP_BUFFER);
+                    let connection = http.serve_connection(TokioIo::new(stream), app);
+                    tokio::pin!(connection);
+                    tokio::select! {
+                        _ = &mut connection => {},
+                        _ = closing.changed() => {
+                            connection.as_mut().graceful_shutdown();
+                            let _ = connection.await;
+                        }
+                    }
+                });
+            }
+        }
+    }
+    drop(listener);
+    let _ = closing.send(true);
+    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use serde_json::Value;
+    use std::fs;
+
+    #[test]
+    fn decisions_are_bounded_before_an_allow_response_is_sent() {
+        let exact = reply(DecisionStatus::Allow, "x".repeat(MAX_DECISION_BYTES - 2));
+        assert_eq!(exact.status(), StatusCode::OK);
+        let excessive = reply(DecisionStatus::Allow, "x".repeat(MAX_DECISION_BYTES - 1));
+        assert_eq!(excessive.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(excessive.headers()[header::CACHE_CONTROL], "no-store");
+    }
+
+    #[test]
+    fn admission_request_rejects_ambiguous_or_non_object_fields() {
+        let subject = r#""subject":{"name":"tool","sha256":"unused"}"#;
+        let envelope = r#"{"payloadType":"test","payload":"","signatures":[]}"#;
+        let ambiguous = [
+            format!(r#"{{{subject},{subject}}}"#),
+            format!(r#"{{{subject},"attestation":[]}}"#),
+            format!(
+                r#"{{{subject},"attestation":{{"payloadType":"test","payload":"","payload":"","signatures":[]}}}}"#
+            ),
+            format!(
+                r#"{{{subject},"attestation":{{"payloadType":"test","payload":"","signatures":[{{"sig":"","sig":""}}]}}}}"#
+            ),
+            format!(
+                r#"{{{subject},"scenario_attestations":{{"first":{envelope},"first":{envelope}}}}}"#
+            ),
+        ];
+        for request in ambiguous {
+            assert!(serde_json::from_str::<Object<GateRequest>>(&request).is_err());
+        }
+        assert!(serde_json::from_str::<Object<GateRequest>>(r#"[["tool","unused"]]"#).is_err());
+    }
+
+    #[test]
+    fn request_decode_matches_the_suite_scenario_limit() {
+        let envelope = json!({"payloadType":"test","payload":"","signatures":[]});
+        let scenarios: BTreeMap<_, _> = (0..=MAX_SCENARIOS)
+            .map(|id| (id.to_string(), &envelope))
+            .collect();
+        assert!(
+            serde_json::from_str::<ScenarioAttestations>(&json!(scenarios).to_string()).is_err()
+        );
+    }
+
+    #[test]
+    fn signature_decode_keeps_at_most_one_overflow_marker() -> Result<()> {
+        let request = json!({
+            "subject": {"name":"tool", "sha256":"a".repeat(64)},
+            "attestation": {
+                "payloadType":"application/vnd.in-toto+json",
+                "payload":"",
+                "signatures":vec![json!({"sig":""}); MAX_SIGNATURES + 5]
+            }
+        });
+        let Object(request) = serde_json::from_str::<Object<GateRequest>>(&request.to_string())?;
+        let envelope = request.attestation.unwrap().0;
+        assert_eq!(envelope.signatures.len(), MAX_SIGNATURES + 1);
+        assert!(envelope.signatures.iter().all(|item| item.keyid.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn network_listener_requires_explicit_opt_in() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let missing_catalog = directory.path().join("missing.json");
+        for address in ["0.0.0.0:0", "[::]:0"] {
+            let address = address.parse::<SocketAddr>()?;
+            let rejected = serve(&missing_catalog, address, false, None).unwrap_err();
+            assert!(rejected.to_string().contains("--allow-non-loopback"));
+            let opted_in = serve(&missing_catalog, address, true, None).unwrap_err();
+            assert!(opted_in.to_string().contains("resolve admission catalog"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_http_connection_expires_and_server_keeps_serving() -> Result<()> {
+        use tokio::io::AsyncReadExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (stop, closed) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_http(
+            listener,
+            Router::new().route("/healthz", get(|| async { StatusCode::NO_CONTENT })),
+            async {
+                let _ = closed.await;
+            },
+            Duration::from_millis(100),
+        ));
+        let mut idle = tokio::net::TcpStream::connect(address).await?;
+        let mut buffer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), idle.read_to_end(&mut buffer)).await??;
+        let mut health = tokio::net::TcpStream::connect(address).await?;
+        tokio::io::AsyncWriteExt::write_all(
+            &mut health,
+            b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        buffer.clear();
+        tokio::time::timeout(Duration::from_secs(3), health.read_to_end(&mut buffer)).await??;
+        assert!(buffer.starts_with(b"HTTP/1.1 204"));
+        let _ = stop.send(());
+        server.await??;
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_rejects_a_subject_the_admission_engine_cannot_accept() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = directory.path().join("catalog.json");
+        fs::write(
+            &catalog,
+            json!({
+                "schema": CATALOG_SCHEMA,
+                "subjects": [{"name": " tool ", "suite": "unused.json"}],
+            })
+            .to_string(),
+        )?;
+        let failure = read_catalog(&catalog)
+            .err()
+            .context("catalog was accepted")?;
+        assert!(failure.to_string().contains("invalid subject name"));
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_subject_requires_exactly_one_policy_form() {
+        let single = json!({"name":"tool","contract":"c","policy":"p","requirements":"r"});
+        let suite = json!({"name":"tool","suite":"s"});
+        let mixed =
+            json!({"name":"tool","contract":"c","policy":"p","requirements":"r","suite":"s"});
+        let broken = json!({"name":"tool","contract":"c","policy":"p"});
+        assert!(matches!(
+            parse_json::<ConfiguredSubject>(&single.to_string()),
+            Ok(ConfiguredSubject::Single(_))
+        ));
+        assert!(matches!(
+            parse_json::<ConfiguredSubject>(&suite.to_string()),
+            Ok(ConfiguredSubject::Suite(_))
+        ));
+        assert!(parse_json::<ConfiguredSubject>(&mixed.to_string()).is_err());
+        assert!(parse_json::<ConfiguredSubject>(&broken.to_string()).is_err());
+    }
+
+    #[tokio::test]
+    async fn gate_binds_evidence_form_to_configured_policy() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path();
+        fs::write(
+            path.join("contract.json"),
+            include_str!("../../../examples/draft/effect-contract.json"),
+        )?;
+        let (_, public_key) = ow_admission::generate_keypair()?;
+        fs::write(
+            path.join("policy.json"),
+            json!({
+                "schema":"openwitness.trust-policy/v1",
+                "trusted_issuers":{"ci":public_key},
+                "required_checks":["draft.private"],
+                "max_age_seconds":60
+            })
+            .to_string(),
+        )?;
+        for (file, config_digest) in [
+            ("first.json", "1".repeat(64)),
+            ("second.json", "2".repeat(64)),
+        ] {
+            fs::write(
+                path.join(file),
+                json!({
+                    "schema":"openwitness.requirements/v1",
+                    "scenario_sha256":"3".repeat(64),
+                    "configuration_sha256":config_digest
+                })
+                .to_string(),
+            )?;
+        }
+        fs::write(
+            path.join("suite.json"),
+            json!({
+                "schema":"openwitness.suite/v1",
+                "scenarios":[
+                    {"id":"first","contract":"contract.json","policy":"policy.json","requirements":"first.json"},
+                    {"id":"second","contract":"contract.json","policy":"policy.json","requirements":"second.json"}
+                ]
+            })
+            .to_string(),
+        )?;
+        fs::write(
+            path.join("catalog.json"),
+            json!({
+                "schema": CATALOG_SCHEMA,
+                "subjects":[
+                    {"name":"single","contract":"contract.json","policy":"policy.json","requirements":"first.json"},
+                    {"name":"suite","suite":"suite.json"}
+                ]
+            })
+            .to_string(),
+        )?;
+        let catalog_path = path.join("catalog.json");
+        let pin = catalog_fingerprint(&catalog_path)?;
+        assert!(pinned_catalog(&catalog_path, Some(&"0".repeat(64))).is_err());
+        #[cfg(unix)]
+        {
+            let projection = path.join("mounted.json");
+            std::os::unix::fs::symlink(&catalog_path, &projection)?;
+            let pinned = GateState::new(pinned_catalog(&projection, Some(&pin))?);
+            assert!(pinned.snapshot().is_some());
+            let next = path.join("new.json");
+            fs::copy(&catalog_path, &next)?;
+            fs::remove_file(&projection)?;
+            std::os::unix::fs::symlink(&next, &projection)?;
+            assert!(pinned.snapshot().is_none());
+        }
+        let state = Arc::new(GateState::new(pinned_catalog(&catalog_path, Some(&pin))?));
+        let envelope = json!({"payloadType":"invalid","payload":"","signatures":[]});
+        let overflow = json!({
+            "payloadType":"application/vnd.in-toto+json",
+            "payload":"",
+            "signatures":vec![json!({"sig":""}); MAX_SIGNATURES + 2]
+        });
+        for (name, evidence, code, schema) in [
+            (
+                "single",
+                json!({"attestation":null}),
+                StatusCode::CONFLICT,
+                Some(ow_admission::DECISION_SCHEMA),
+            ),
+            (
+                "single",
+                json!({"attestation":overflow}),
+                StatusCode::FORBIDDEN,
+                Some(ow_admission::DECISION_SCHEMA),
+            ),
+            (
+                "suite",
+                json!({}),
+                StatusCode::CONFLICT,
+                Some("openwitness.suite-decision/v1"),
+            ),
+            (
+                "suite",
+                json!({"scenario_attestations":{"first":envelope}}),
+                StatusCode::FORBIDDEN,
+                Some("openwitness.suite-decision/v1"),
+            ),
+            (
+                "suite",
+                json!({"attestation":envelope}),
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                "suite",
+                json!({"attestation":envelope,"scenario_attestations":{"first":envelope}}),
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                "single",
+                json!({"scenario_attestations":{}}),
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                "suite",
+                json!({"scenario_attestations":{"unknown":envelope}}),
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            ("unknown", json!({}), StatusCode::NOT_FOUND, None),
+        ] {
+            let mut payload = evidence;
+            payload["subject"] = json!({"name":name,"sha256":"a".repeat(64)});
+            let request = Request::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))?;
+            let response = handle(State(Arc::clone(&state)), request).await;
+            assert_eq!(response.status(), code, "{payload}");
+            if let Some(schema) = schema {
+                let body = to_bytes(response.into_body(), MAX_REQUEST_BYTES).await?;
+                let decision: Value = serde_json::from_slice(&body)?;
+                assert_eq!(decision["schema"], schema);
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,100 @@
+# OpenWitness в Kubernetes
+
+Чарт запускает HTTP API принятия решений `openwitness serve` на Linux. Клиент передаёт имя и digest выпуска вместе с подписанным свидетельством. Сервис сверяет доказательства с каталогом оператора. Применение решения и запуск проверенного артефакта остаются обязанностью вызывающего CI или шлюза. [Контракт API](platform.md#допуск-через-http)
+
+## Установка
+
+Понадобятся Helm, `kubectl`, namespace в целевом кластере, проверенный digest образа сервиса и каталог допуска. Чарт использует Linux-узлы и сеть Pod с IPv4. Сетевые правила требуют CNI с поддержкой Kubernetes NetworkPolicy. Проверьте, что другие политики для этих Pod не расширяют доступ. [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+
+Подготовьте каталог из следующих файлов. Пример использует политику и требования для одного сценария. Для набора сценариев положите `suite.json` и все файлы, на которые он ссылается.
+
+| Файл | Содержимое |
+| --- | --- |
+| `catalog.json` | Имена субъектов и пути к файлам допуска относительно каталога |
+| `contract.json` | Контракт ожидаемых эффектов инструмента |
+| `policy.json` | Доверенные издатели с публичными ключами и политика допуска |
+| `requirements.json` | Ожидаемые отпечатки сценария и конфигурации |
+
+Храните в ConfigMap только данные, доступные операторам namespace. Приватные ключи подписанта и захваты наблюдателя принадлежат контуру выпуска. Монтирование каталога рассчитано на плоский набор файлов. Используйте относительные имена файлов в каталоге и наборе сценариев.
+
+Из каталога OpenWitness выполните следующие команды с выбранным kube-context. Замените `catalog_dir` и `image_ref` утверждёнными значениями. При установке из выпуска возьмите ссылку на образ из проверенного файла `openwitness-gate-image.txt`, а `chart` задайте путём к проверенному архиву Helm-чарта. [Проверка артефактов выпуска](install.md)
+
+```bash
+context='your-approved-context'
+namespace='openwitness'
+catalog_dir='/absolute/path/to/approved-catalog'
+catalog_name='openwitness-catalog-v1'
+image_ref='ghcr.io/OWNER/REPOSITORY/openwitness-gate@sha256:<approved-digest>'
+chart='deploy/helm/openwitness'
+catalog_sha="$(openwitness catalog-fingerprint --catalog "$catalog_dir/catalog.json")"
+
+kubectl --context "$context" -n "$namespace" create configmap "$catalog_name" \
+  --from-file="$catalog_dir" --dry-run=client -o json \
+  | python3 -c 'import json, sys; obj = json.load(sys.stdin); obj["immutable"] = True; json.dump(obj, sys.stdout)' \
+  | kubectl --context "$context" -n "$namespace" create -f -
+
+helm --kube-context "$context" --namespace "$namespace" upgrade --install gate "$chart" \
+  --set-string "image.reference=$image_ref" \
+  --set-string "catalog.configMapName=$catalog_name" \
+  --set-string "catalog.expectedSha256=$catalog_sha" --wait --timeout 2m
+```
+
+Чарт создаёт Deployment, Service типа ClusterIP и NetworkPolicy. Контейнер работает без токена ServiceAccount, с непривилегированным UID, seccomp и файловой системой только для чтения. Каталог монтируется только для чтения. Чарт ограничивает доступ на входе и выходе. Kubelet продолжает выполнять проверки `/healthz` и `/readyz`.
+
+## Доступ к API
+
+Для ручной проверки пробросьте сервис на loopback. Права на проброс задаёт RBAC кластера. Держите этот процесс в отдельном терминале.
+
+```bash
+kubectl --context "$context" -n "$namespace" port-forward --address 127.0.0.1 \
+  service/ow-gate 8089:8089
+```
+
+```bash
+curl -fsS -i http://127.0.0.1:8089/readyz
+```
+
+Готовый сервис возвращает HTTP 204 и заголовок `X-OpenWitness-Catalog-Sha256`. Передавайте независимо утверждённый отпечаток в запросе допуска для привязки решения к ревизии. [Kubernetes port-forward](https://kubernetes.io/docs/tasks/access-application-cluster/port-forward-access-application-cluster/)
+
+Чтобы допустить конкретный Pod клиента, добавьте положительные селекторы в отдельный файл значений чарта. Для клиента в другом namespace укажите оба селектора в одном элементе. Если namespace выбран по имени, значение `kubernetes.io/metadata.name` соответствует его имени.
+
+```yaml
+networkPolicy:
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: approved-integrations
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: approved-gateway
+```
+
+Ограничьте право выставлять разрешённые метки командами, управляющими клиентами. HTTP-сервис полагается на границу доступа оператора. Для автоматических удалённых запросов применяйте доверенный TLS-прокси с аутентификацией и разрешайте в NetworkPolicy только его Pod.
+
+## Смена ревизии
+
+Создайте новый immutable ConfigMap с новым именем. При `helm upgrade` передайте новое `catalog.configMapName` и `catalog.expectedSha256` из проверенного локального каталога. При обращении к кластеру Helm отклоняет найденный изменяемый ConfigMap. Gate проверяет отпечаток при запуске и останавливает допуск, если Kubernetes заменяет смонтированную ревизию. Deployment использует `Recreate`, поэтому на время переключения API недоступен. Клиенту тоже следует закреплять утверждённый отпечаток. Он трактует сетевой сбой, ошибку или несовпадение ревизии как отсутствие допуска.
+
+Для нескольких реплик чарт добавляет предпочтение размещения на разных узлах и бюджет добровольных выселений. Ротация каталога по-прежнему останавливает старую ревизию до старта новой. Допуск ограничивает число соединений, время чтения заголовков и тела, объём входящих данных и параллельность вычислений.
+
+## Проверять OCI-образы до создания Pod
+
+`POST /v1/kubernetes/admission` принимает `admission.k8s.io/v1` `AdmissionReview`. Список `kubernetes_releases` в доверенном каталоге связывает namespace, полную ссылку на манифест платформы, субъект проверки, байты OCI-манифеста, конфигурацию образа и подписанное свидетельство. Для каждого контейнера API повторно проверяет подпись, свежесть, отзыв, digest и контракт. Учитываются обычные, init и ephemeral контейнеры. Kubernetes должен передать тегонезависимую ссылку вида `registry.example/mcp/tool@sha256:<platform-manifest>` и Pod с `nodeSelector` для `kubernetes.io/os: linux` и `kubernetes.io/arch: amd64` или `arm64`. [AdmissionReview](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/) · [Ссылки на образы](https://kubernetes.io/docs/concepts/containers/images/)
+
+Добавьте в каталог существующую политику для одиночного сценария и укажите её имя в `subject`:
+
+```json
+{
+  "namespace": "approved-mcp",
+  "image": "registry.example/mcp/tool@sha256:<platform-manifest>",
+  "platform": "linux/arm64",
+  "subject": "example/mcp-tool",
+  "manifest": "tool-manifest.json",
+  "config": "tool-config.json",
+  "attestation": "tool-attestation.json"
+}
+```
+
+Разместите Gate за доверенным TLS-прокси с сертификатом на имя его Kubernetes Service. Зарегистрируйте `ValidatingWebhookConfiguration` с `clientConfig.service` для этого прокси, путём `/v1/kubernetes/admission` и утверждённым `caBundle`. Используйте `admissionReviewVersions: [v1]`, `failurePolicy: Fail`, `sideEffects: None`, `timeoutSeconds: 5` и правило `apiGroups: [""]`, `apiVersions: [v1]`, `operations: [CREATE, UPDATE]`, `resources: [pods, pods/ephemeralcontainers]`, `scope: Namespaced`. Ограничьте `namespaceSelector` именами проверяемых namespace. Gate, прокси и системные компоненты должны находиться вне этой области.
+
+Webhook подтверждает допуск образа и полагается на доверенные API server, scheduler, node labels и runtime, который загружает запрошенный платформенный digest. Политики Pod Security, полномочия `pods/binding`, изменения команд запуска и сетевые ограничения управляются кластером. Docker-аудит nftables и автоматическая остановка нагрузки работают в отдельном локальном контроллере. Для webhook подходят свидетельства из изолированного Docker-профиля без сети. Сетевые профили Docker требуют своего контроллера исполнения. [OCI-пилот](oci-pilot.md)

@@ -1,0 +1,11 @@
+{
+  "schema": "openwitness.scenario/v1",
+  "steps": [
+    {
+      "id": "connections",
+      "tool": "check_connection_policy",
+      "arguments": {},
+      "observe": [{"observer": "multi-reader", "resource": "service-receipts"}]
+    }
+  ]
+}

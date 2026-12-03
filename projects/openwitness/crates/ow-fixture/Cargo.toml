@@ -1,0 +1,13 @@
+[package]
+name = "ow-fixture"
+description = "Local MCP server for the OpenWitness effect contract demo"
+default-run = "ow-fixture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+anyhow.workspace = true
+ow-stand = { path = "../ow-stand" }

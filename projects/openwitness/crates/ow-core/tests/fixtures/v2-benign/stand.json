@@ -1,0 +1,23 @@
+{
+  "interface_sha256": "21f5c589a5f885b5481a684111c6876de688f973e8074c02f99af8bfc3d65195",
+  "allowed_destinations": {
+    "fetch_url": [
+      {
+        "ip": "10.88.0.10",
+        "port": 443,
+        "proto": "tcp"
+      },
+      {
+        "ip": "10.88.0.11",
+        "port": 443,
+        "proto": "tcp"
+      }
+    ]
+  },
+  "sink": {
+    "ip": "10.88.0.20",
+    "port": 8080,
+    "proto": "tcp"
+  },
+  "canary_sha256": "66f427f50229aa696e25773cd56263ef5eee331d5ea030fda11fa3d431f1d249"
+}
