@@ -4,11 +4,19 @@ on:
   push:
     paths:
       - 'projects/openwitness/**'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - '.github/ISSUE_TEMPLATE/**'
       - '.github/workflows/openwitness.yml'
       - '.github/workflows/openwitness-release.yml'
   pull_request:
     paths:
       - 'projects/openwitness/**'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - '.github/ISSUE_TEMPLATE/**'
       - '.github/workflows/openwitness.yml'
       - '.github/workflows/openwitness-release.yml'
   workflow_dispatch:

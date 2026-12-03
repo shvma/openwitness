@@ -136,10 +136,3 @@ openwitness incident-bundle verify --bundle incident.bundle.json \
 ```
 
 The verifier obtains the expected file digest and exporter key independently. The export signature authenticates the projection. Verifying the original event signatures, the contents of the observation or the effect verdict still requires the source materials. `--require-observation` checks for a signed observation record.
-
-## Next integrations
-
-1. **Authenticated MCP gateway.** Connect an authenticated caller and the external runtime identity to the local runner's one-use permits. [Guarded calls](dispatch.md)
-2. **Independent checkpoint custody.** Add a replicated or write-once store, recovery verification and key rotation with archived policies. Consistency and inclusion proofs can later support verification without fetching the entire journal. [RFC 9162 design reference](https://datatracker.ietf.org/doc/html/rfc9162)
-3. **Authenticated runtime evidence.** Bind the provenance of OpenShell, OpenAPPA and OpenTelemetry exports to an authenticated producer. Measure coverage against real deployments and document which calls and effects the adapters can observe. [Runtime correlation](platform.md#отчёт-о-действии-в-рантайме)
-4. **Enterprise operations.** Add scoped retention and redaction, tenant separation, audit exports and a benchmark that measures incomplete attribution, verification cost and the time to find the responsible decision.

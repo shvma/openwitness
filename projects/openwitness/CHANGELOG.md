@@ -5,6 +5,10 @@ This file records changes that affect OpenWitness users and operators. Versions 
 
 ## [Unreleased]
 
+### Added
+
+- A contributor guide and issue forms for bug reports and feature requests.
+
 ## [0.1.0] - 2026-12-03
 
 This pilot release gives deployers a way to decide whether to admit an MCP tool build using signed evidence of its observed effects.

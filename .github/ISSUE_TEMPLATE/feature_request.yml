@@ -1,0 +1,17 @@
+name: Feature request
+description: Describe a workflow OpenWitness could support
+body:
+  - type: textarea
+    id: workflow
+    attributes:
+      label: What are you trying to do?
+      description: Describe the workflow and where it currently gets stuck.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What behavior would help?
+      description: Describe the expected result and the integration or environment it applies to.
+    validations:
+      required: true

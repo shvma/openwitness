@@ -1,0 +1,22 @@
+name: Bug report
+description: Report incorrect behavior in OpenWitness
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      placeholder: openwitness --version, a release tag, or a commit SHA
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the platform and any relevant MCP transport, Docker or Kubernetes version.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and observed behavior
+      description: Include steps to reproduce the problem using test data and redact any sensitive output.
+    validations:
+      required: true

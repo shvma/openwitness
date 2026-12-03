@@ -13,7 +13,12 @@ from io import BytesIO
 
 
 PROJECT = "projects/openwitness"
-WORKFLOWS = (
+ROOT_FILES = (
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    ".github/ISSUE_TEMPLATE/bug_report.yml",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/ISSUE_TEMPLATE/feature_request.yml",
     ".github/workflows/openwitness.yml",
     ".github/workflows/openwitness-release.yml",
 )
@@ -30,7 +35,8 @@ exact release.
 - [Signed action journal](projects/openwitness/docs/provenance.md)
 - [Python SDK](projects/openwitness/docs/sdk.md)
 - [Kubernetes deployment](projects/openwitness/docs/kubernetes.md)
-- [Security](projects/openwitness/SECURITY.md)
+- [Contributing](CONTRIBUTING.md)
+- [Security](SECURITY.md)
 """
 
 
@@ -61,6 +67,8 @@ def entries(project_root):
         raise ValueError("source manifest must be sorted and contain unique paths")
     if not {"LICENSE", "README.md", MANIFEST}.issubset(manifest):
         raise ValueError("source manifest must contain README, LICENSE and itself")
+    if "BACKLOG.md" in manifest:
+        raise ValueError("the internal backlog cannot be exported")
     output = {"README.md": (ROOT_README, 0o644)}
     for name in manifest:
         data, mode = path_entry(project_root, name)
@@ -71,7 +79,7 @@ def entries(project_root):
             data = data.rstrip() + b"\n" + README_MARKER
             output["LICENSE"] = path_entry(project_root, "LICENSE")
         output[f"{PROJECT}/{name}"] = (data, mode)
-    for name in WORKFLOWS:
+    for name in ROOT_FILES:
         output[name] = path_entry(project_root.parent.parent, name)
     return output
 

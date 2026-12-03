@@ -16,7 +16,7 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
-# Версии закреплены точно и старше двух недель на 2026-11-18 (см. BACKLOG.md).
+# Точные версии зависимостей закреплены для воспроизводимой сборки.
 [workspace.dependencies]
 rmcp = { version = "=3.8.0", default-features = false }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "time", "net", "fs", "process", "sync"] }
