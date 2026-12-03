@@ -9,11 +9,15 @@ use ow_core::interface::sha256_hex;
 use serde::{Deserialize, Serialize};
 
 use crate::release::ReleasePolicy;
-use crate::{parse_json, read_text};
+use crate::{parse_json, read_file_limited, read_text};
 
 const SUITE_SCHEMA: &str = "openwitness.suite/v1";
 const SUITE_DECISION_SCHEMA: &str = "openwitness.suite-decision/v1";
+const ATTESTATIONS_SCHEMA: &str = "openwitness.suite-attestations/v1";
 pub(crate) const MAX_SCENARIOS: usize = 64;
+pub(crate) const MAX_ATTESTATIONS_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REPLAY_SOURCE_FILE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REPLAY_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +35,38 @@ struct ScenarioConfig {
     requirements: PathBuf,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SuiteAttestations {
+    schema: String,
+    attestations: BTreeMap<String, Envelope>,
+}
+
+/// Read a suite attestation archive for qualification or historical replay.
+pub fn parse_attestations(text: &str) -> Result<BTreeMap<String, Envelope>> {
+    ensure!(
+        text.len() <= MAX_ATTESTATIONS_BYTES,
+        "suite attestations exceed byte limit"
+    );
+    ensure!(
+        text.trim_start().starts_with('{'),
+        "suite attestations must be a JSON object"
+    );
+    let archive: SuiteAttestations = parse_json(text).context("invalid suite attestations")?;
+    ensure!(
+        archive.schema == ATTESTATIONS_SCHEMA,
+        "invalid suite attestations schema"
+    );
+    ensure!(
+        archive.attestations.len() <= MAX_SCENARIOS,
+        "too many supplied scenarios"
+    );
+    for id in archive.attestations.keys() {
+        ensure!(valid_id(id), "invalid scenario ID {id:?}");
+    }
+    Ok(archive.attestations)
+}
+
 pub struct SuitePolicy {
     scenarios: BTreeMap<String, ReleasePolicy>,
     input_paths: Vec<PathBuf>,
@@ -46,6 +82,8 @@ pub struct SuiteDecision {
     pub suite_sha256: String,
     pub scenarios: BTreeMap<String, Decision>,
     pub coverage: SuiteCoverage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_at: Option<u64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,9 +100,22 @@ pub struct SuiteCoverage {
 
 impl SuitePolicy {
     pub fn load(path: &Path) -> Result<Self> {
-        let mut documents = BTreeMap::new();
+        Self::load_with_budget(path, None)
+    }
+
+    /// Load a suite with a byte budget charged for every source file reference.
+    pub fn load_for_replay(path: &Path) -> Result<Self> {
+        Self::load_with_budget(path, Some(MAX_REPLAY_SOURCE_BYTES))
+    }
+
+    fn load_with_budget(path: &Path, remaining_bytes: Option<usize>) -> Result<Self> {
+        let mut documents = SuiteDocuments {
+            contents: BTreeMap::new(),
+            remaining_bytes,
+        };
         let suite_path = load_document(path, &mut documents)?;
-        let config: SuiteConfig = parse_json(&documents[&suite_path]).context("invalid suite")?;
+        let config: SuiteConfig =
+            parse_json(&documents.contents[&suite_path]).context("invalid suite")?;
         ensure!(config.schema == SUITE_SCHEMA, "invalid suite schema");
         ensure!(
             (1..=MAX_SCENARIOS).contains(&config.scenarios.len()),
@@ -103,7 +154,7 @@ impl SuitePolicy {
         let sha256 = sha256_hex(&serde_json::to_vec(&(SUITE_SCHEMA, revisions))?);
         Ok(Self {
             scenarios,
-            input_paths: documents.into_keys().collect(),
+            input_paths: documents.contents.into_keys().collect(),
             sha256,
         })
     }
@@ -128,18 +179,28 @@ impl SuitePolicy {
         {
             anyhow::bail!("attestation supplied for unknown scenario {id:?}");
         }
+        self.decide_retained(subject, attestations, now)
+    }
 
+    /// Evaluate only evidence keyed to a scenario still present in this suite.
+    /// Callers must validate the archive against the historical suite first.
+    pub(crate) fn decide_retained(
+        &self,
+        subject: Subject,
+        attestations: &BTreeMap<String, Envelope>,
+        now: u64,
+    ) -> Result<SuiteDecision> {
         let mut coverage = SuiteCoverage {
             required: self.scenarios.len(),
-            supplied: attestations.len(),
-            missing: self.scenarios.len() - attestations.len(),
             ..SuiteCoverage::default()
         };
         let mut scenarios = BTreeMap::new();
         let mut budget = VerificationBudget::default();
         for (id, policy) in &self.scenarios {
+            let evidence = attestations.get(id);
+            coverage.supplied += usize::from(evidence.is_some());
             let decision = policy
-                .decide_with_budget(subject.clone(), attestations.get(id), now, &mut budget)
+                .decide_with_budget(subject.clone(), evidence, now, &mut budget)
                 .with_context(|| format!("decide suite scenario {id:?}"))?;
             match decision.status {
                 DecisionStatus::Allow => coverage.allowed += 1,
@@ -148,6 +209,7 @@ impl SuitePolicy {
             }
             scenarios.insert(id.clone(), decision);
         }
+        coverage.missing = coverage.required - coverage.supplied;
 
         let status = if coverage.denied > 0 {
             DecisionStatus::Deny
@@ -163,6 +225,7 @@ impl SuitePolicy {
             suite_sha256: self.sha256.clone(),
             scenarios,
             coverage,
+            evaluated_at: None,
         })
     }
 }
@@ -180,26 +243,101 @@ fn load_scenario(
     contract: &Path,
     policy: &Path,
     requirements: &Path,
-    documents: &mut BTreeMap<PathBuf, String>,
+    documents: &mut SuiteDocuments,
 ) -> Result<ReleasePolicy> {
     let contract = load_document(&parent.join(contract), documents)?;
     let policy = load_document(&parent.join(policy), documents)?;
     let requirements = load_document(&parent.join(requirements), documents)?;
     ReleasePolicy::from_contents(
-        &documents[&contract],
-        &documents[&policy],
-        &documents[&requirements],
+        &documents.contents[&contract],
+        &documents.contents[&policy],
+        &documents.contents[&requirements],
     )
 }
 
-fn load_document(path: &Path, documents: &mut BTreeMap<PathBuf, String>) -> Result<PathBuf> {
+struct SuiteDocuments {
+    contents: BTreeMap<PathBuf, String>,
+    remaining_bytes: Option<usize>,
+}
+
+fn load_document(path: &Path, documents: &mut SuiteDocuments) -> Result<PathBuf> {
     let canonical = path
         .canonicalize()
         .with_context(|| format!("resolve {}", path.display()))?;
-    if let Entry::Vacant(entry) = documents.entry(canonical.clone()) {
-        let content =
-            read_text(entry.key()).with_context(|| format!("read {}", entry.key().display()))?;
-        entry.insert(content);
+    let used = match documents.contents.entry(canonical.clone()) {
+        Entry::Occupied(entry) => entry.get().len(),
+        Entry::Vacant(entry) => {
+            let content = match documents.remaining_bytes {
+                Some(remaining) => {
+                    let bytes =
+                        read_file_limited(entry.key(), remaining.min(MAX_REPLAY_SOURCE_FILE_BYTES))
+                            .with_context(|| {
+                                format!(
+                                    "read {} within the suite replay byte budget",
+                                    entry.key().display()
+                                )
+                            })?;
+                    String::from_utf8(bytes)
+                        .with_context(|| format!("{} is not UTF-8", entry.key().display()))?
+                }
+                None => read_text(entry.key())
+                    .with_context(|| format!("read {}", entry.key().display()))?,
+            };
+            entry.insert(content).len()
+        }
+    };
+    if let Some(remaining) = &mut documents.remaining_bytes {
+        *remaining = remaining
+            .checked_sub(used)
+            .context("suite replay exceeds source byte budget")?;
     }
     Ok(canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_budget_charges_cached_references_without_rereading() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let shared = directory.path().join("shared.json");
+        let other = directory.path().join("other.json");
+        std::fs::write(&shared, b"1234")?;
+        std::fs::write(&other, b"12")?;
+        let mut documents = SuiteDocuments {
+            contents: BTreeMap::new(),
+            remaining_bytes: Some(9),
+        };
+        let cached = load_document(&shared, &mut documents)?;
+        std::fs::write(&shared, b"changed on disk")?;
+        assert_eq!(
+            cached,
+            load_document(&directory.path().join("./shared.json"), &mut documents)?
+        );
+        assert_eq!(documents.remaining_bytes, Some(1));
+        assert_eq!(documents.contents[&cached], "1234");
+        assert!(load_document(&shared, &mut documents).is_err());
+        assert!(load_document(&other, &mut documents).is_err());
+        assert_eq!(documents.contents.len(), 1);
+        assert_eq!(documents.remaining_bytes, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn archived_attestations_require_an_unambiguous_object_and_schema() {
+        assert!(
+            parse_attestations(
+                r#"{"schema":"openwitness.suite-attestations/v1","attestations":{}}"#
+            )
+            .is_ok()
+        );
+        for invalid in [
+            r#"["openwitness.suite-attestations/v1",{}]"#,
+            r#"{"schema":"other","attestations":{}}"#,
+            r#"{"schema":"openwitness.suite-attestations/v1","attestations":{"a":{"payloadType":"x","payload":"","signatures":[]},"a":{"payloadType":"x","payload":"","signatures":[]}}}"#,
+        ] {
+            assert!(parse_attestations(invalid).is_err());
+        }
+    }
 }

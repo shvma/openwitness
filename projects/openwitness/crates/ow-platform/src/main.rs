@@ -9,12 +9,14 @@ use ow_admission::{DecisionStatus, Envelope, Subject};
 use ow_core::effects::{Contract, Observations, Verdict, evaluate, evaluate_effects};
 use ow_core::interface::sha256_hex;
 use ow_platform::gate::{self, ReleasePolicy, unix_time};
-use ow_platform::suite::SuitePolicy;
+use ow_platform::suite::{SuitePolicy, parse_attestations};
 use ow_platform::{
     Evidence, compare, digest_file, minimized_evidence, parse_json, read_text, runtime, write_json,
 };
 
 mod dispatch_cli;
+mod history;
+mod history_cli;
 mod incident_bundle_cli;
 mod mcp_http;
 mod oci_cli;
@@ -43,6 +45,11 @@ enum Operation {
     Dispatch {
         #[command(subcommand)]
         operation: dispatch_cli::Operation,
+    },
+    /// Attest to and admit a release based on a bounded resource history.
+    History {
+        #[command(subcommand)]
+        operation: history_cli::Operation,
     },
     /// Export or verify a minimized, separately signed investigation bundle.
     IncidentBundle {
@@ -117,6 +124,9 @@ enum Operation {
         attestations: Option<PathBuf>,
         #[command(flatten)]
         subject: SubjectArgs,
+        /// Include the actual evaluation time in the decision for later replay.
+        #[arg(long)]
+        record_evaluation_time: bool,
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -224,13 +234,6 @@ impl SubjectArgs {
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SuiteAttestations {
-    schema: String,
-    attestations: BTreeMap<String, Envelope>,
-}
-
 #[derive(Subcommand)]
 enum RegistryOperation {
     /// Publish an envelope and print its SHA-256 digest.
@@ -290,6 +293,7 @@ fn run(command: Operation) -> Result<u8> {
     match command {
         Operation::Oci { operation } => oci_cli::run(*operation),
         Operation::Dispatch { operation } => dispatch_cli::run(operation),
+        Operation::History { operation } => history_cli::run(operation),
         Operation::IncidentBundle { operation } => incident_bundle_cli::run(operation),
         Operation::Replay { command } => replay_cli::run(command),
         Operation::McpHttp(args) => mcp_http::run(args),
@@ -397,6 +401,7 @@ fn run(command: Operation) -> Result<u8> {
             suite,
             attestations,
             subject,
+            record_evaluation_time,
             output,
         } => {
             let policy = SuitePolicy::load(&suite)?;
@@ -407,17 +412,16 @@ fn run(command: Operation) -> Result<u8> {
             inputs.extend(subject.artifact.as_deref());
             protect_output(output.as_deref(), &inputs)?;
             let envelopes = match attestations {
-                Some(path) => {
-                    let row: SuiteAttestations = load(&path)?;
-                    ensure!(
-                        row.schema == "openwitness.suite-attestations/v1",
-                        "invalid suite attestations schema"
-                    );
-                    row.attestations
-                }
+                Some(path) => parse_attestations(&read_text(&path)?)
+                    .with_context(|| format!("parse {}", path.display()))?,
                 None => BTreeMap::new(),
             };
-            let decision = policy.decide(subject.resolve()?, &envelopes, unix_time()?)?;
+            let subject = subject.resolve()?;
+            let evaluated_at = unix_time()?;
+            let mut decision = policy.decide(subject, &envelopes, evaluated_at)?;
+            if record_evaluation_time {
+                decision.evaluated_at = Some(evaluated_at);
+            }
             write_json(output.as_deref(), &decision)?;
             Ok(decision_exit(decision.status))
         }

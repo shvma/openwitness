@@ -175,5 +175,6 @@ fn scope(
         tool: step.tool.clone(),
         arguments_sha256: arguments_sha256(&step.arguments)?,
         policy_sha256: policy_sha256.to_owned(),
+        business_operation: plan.business_operation.clone(),
     })
 }

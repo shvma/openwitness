@@ -58,6 +58,7 @@ crates/ow-fixture/src/bin/ow-fixture-release-candidate.rs
 crates/ow-fixture/src/lib.rs
 crates/ow-fixture/src/main.rs
 crates/ow-harness/Cargo.toml
+crates/ow-harness/src/attribution.rs
 crates/ow-harness/src/budget.rs
 crates/ow-harness/src/dispatch_run.rs
 crates/ow-harness/src/main.rs
@@ -71,6 +72,8 @@ crates/ow-platform/src/dispatch.rs
 crates/ow-platform/src/dispatch_cli.rs
 crates/ow-platform/src/files.rs
 crates/ow-platform/src/gate.rs
+crates/ow-platform/src/history.rs
+crates/ow-platform/src/history_cli.rs
 crates/ow-platform/src/incident_bundle.rs
 crates/ow-platform/src/incident_bundle_cli.rs
 crates/ow-platform/src/kubernetes.rs
@@ -110,8 +113,13 @@ crates/ow-sensor/src/event.rs
 crates/ow-sensor/src/main.rs
 crates/ow-sensor/src/sensor.rs
 crates/ow-stand/Cargo.toml
+crates/ow-stand/sql/history.sql
+crates/ow-stand/sql/idempotency.sql
+crates/ow-stand/src/attribution.rs
+crates/ow-stand/src/history.rs
 crates/ow-stand/src/lib.rs
 crates/ow-stand/src/main.rs
+crates/ow-stand/src/recipient.rs
 deploy/helm/openwitness/Chart.yaml
 deploy/helm/openwitness/templates/_helpers.tpl
 deploy/helm/openwitness/templates/deployment.yaml
@@ -126,6 +134,8 @@ docker/Dockerfile.nft
 docker/nft-events.c
 docs/delivery.md
 docs/dispatch.md
+docs/failover.md
+docs/history.md
 docs/install.md
 docs/kubernetes.md
 docs/oci-egress.md
@@ -152,9 +162,12 @@ scripts/check-lockfile.py
 scripts/demo.py
 scripts/dispatch-demo.py
 scripts/export-public.py
+scripts/failover-demo.py
+scripts/history-demo.py
 scripts/install.py
 scripts/licenses/jsonschema.LICENSE
 scripts/licenses/nugine-simd.LICENSE
+scripts/licenses/objc2.LICENSE.md
 scripts/oci-pilot.py
 scripts/oci_events.py
 scripts/oci_firewall.py
@@ -169,6 +182,8 @@ scripts/public-source-files.txt
 scripts/python-build-requirements.txt
 scripts/python-ci-requirements.txt
 scripts/release.py
+scripts/run-failover-demo.py
+scripts/run-history-demo.py
 scripts/sensor-smoke.sh
 scripts/suite-demo.py
 sdk/python/.gitignore

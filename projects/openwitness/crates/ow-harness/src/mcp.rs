@@ -351,15 +351,28 @@ impl Client {
             let params = params
                 .as_object_mut()
                 .context("MCP request parameters must be an object")?;
-            ensure!(
-                !params.contains_key("_meta"),
-                "MCP request metadata is reserved"
-            );
-            params.insert("_meta".to_owned(), json!({
-                "io.modelcontextprotocol/protocolVersion": self.protocol.version(),
-                "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name":"openwitness","version":env!("CARGO_PKG_VERSION")}
-            }));
+            let metadata = params
+                .entry("_meta")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .context("MCP request metadata must be an object")?;
+            for (key, value) in [
+                (
+                    "io.modelcontextprotocol/protocolVersion",
+                    json!(self.protocol.version()),
+                ),
+                ("io.modelcontextprotocol/clientCapabilities", json!({})),
+                (
+                    "io.modelcontextprotocol/clientInfo",
+                    json!({"name":"openwitness","version":env!("CARGO_PKG_VERSION")}),
+                ),
+            ] {
+                ensure!(
+                    !metadata.contains_key(key),
+                    "MCP protocol metadata is reserved"
+                );
+                metadata.insert(key.to_owned(), value);
+            }
         }
         let id = self.next_id;
         self.next_id += 1;

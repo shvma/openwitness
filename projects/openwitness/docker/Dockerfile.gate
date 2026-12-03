@@ -7,6 +7,7 @@ COPY crates/ crates/
 RUN cargo build --locked --release -p ow-platform --bin openwitness \
     && install -Dm0755 target/release/openwitness /out/openwitness
 COPY scripts/install.py scripts/release.py scripts/
+COPY scripts/licenses/ scripts/licenses/
 RUN target="$(rustc -vV | sed -n 's/^host: //p')" \
     && python3 -B scripts/release.py notices --package ow-platform --target "$target" \
         --output /out/THIRD_PARTY_NOTICES.txt

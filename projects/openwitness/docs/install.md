@@ -4,11 +4,11 @@
 
 ## Установка с GitHub Releases
 
-Эти команды работают для опубликованного тега. Укажите репозиторий в `OWNER/REPO` и номер выпущенной версии в `version`. Если нужный тег ещё не опубликован, [запустите пример из исходников](../README.md#первый-сквозной-прогон).
+Для установки из [выпуска 0.2.0](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.2.0) используйте команды ниже. Для другой опубликованной версии поменяйте `version`. Для [локальных MCP-стендов](../README.md#первый-сквозной-прогон), включая переключение PostgreSQL, соберите `ow-stand` и `ow-fixture` из тега `openwitness-v0.2.0`.
 
 ```bash
-repo=OWNER/REPO
-version=0.1.0
+repo=shvma/openwitness
+version=0.2.0
 tag="openwitness-v$version"
 work="$(mktemp -d)"
 
@@ -45,13 +45,42 @@ gh attestation verify "$work/$wheel" --repo "$repo" \
 python -m pip install --no-deps "$work/$wheel"
 ```
 
+## Проверка Helm-чарта и OCI-образа
+
+Выпуск содержит архив Helm-чарта и файл `openwitness-gate-image.txt` с адресом образа по digest. Проверьте происхождение обоих вложений и аттестацию OCI-индекса. Используйте `repo`, `version`, `tag` и `work` из предыдущего примера.
+
+```bash
+chart="openwitness-$version.tgz"
+verify_release_asset() {
+  local asset="$1"
+  gh release download "$tag" --repo "$repo" --pattern "$asset" --dir "$work" &&
+  gh release verify-asset "$tag" "$work/$asset" --repo "$repo" &&
+  gh attestation verify "$work/$asset" --repo "$repo" \
+    --hostname github.com \
+    --signer-workflow "$repo/.github/workflows/openwitness-release.yml" \
+    --predicate-type https://slsa.dev/provenance/v1 \
+    --source-ref "refs/tags/$tag" --deny-self-hosted-runners
+}
+
+verify_release_asset "$chart" &&
+verify_release_asset openwitness-gate-image.txt &&
+image_ref="$(cat "$work/openwitness-gate-image.txt")" &&
+gh attestation verify "oci://$image_ref" --repo "$repo" \
+  --hostname github.com \
+  --signer-workflow "$repo/.github/workflows/openwitness-release.yml" \
+  --predicate-type https://slsa.dev/provenance/v1 \
+  --source-ref "refs/tags/$tag" --deny-self-hosted-runners
+```
+
+Используйте проверенные `$work/$chart` и `$image_ref` в [команде развёртывания Kubernetes](kubernetes.md).
+
 ## Установка из проверенного локального архива
 
 Если архив и установщик уже получены в доверенной среде, сохраните SHA-256 архива из проверенного источника и передайте его явно.
 
 ```bash
-python3 scripts/install.py --version 0.1.0 \
-  --archive /path/openwitness-v0.1.0-aarch64-apple-darwin.tar.gz \
+python3 scripts/install.py --version 0.2.0 \
+  --archive /path/openwitness-v0.2.0-aarch64-apple-darwin.tar.gz \
   --sha256 "$approved_archive_sha256" \
   --prefix "$HOME/.local"
 ```

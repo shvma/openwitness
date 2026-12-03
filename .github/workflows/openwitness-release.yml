@@ -172,6 +172,18 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ github.ref_name }}
+      - name: Smoke test the exact native image digest
+        env:
+          IMAGE: ${{ steps.reference.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          image_ref="$IMAGE@$DIGEST"
+          docker pull --platform "linux/$ARCHITECTURE" "$image_ref"
+          [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image_ref")" == "linux/$ARCHITECTURE" ]]
+          version="$(docker run --rm --pull never --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges "$image_ref" --version)"
+          [[ "$version" == "openwitness ${GITHUB_REF_NAME#openwitness-v}" ]]
       - name: Persist the immutable digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}

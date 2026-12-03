@@ -6,6 +6,7 @@
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -24,6 +25,30 @@ const INTENT_SCHEMA: &str = "openwitness.dispatch-intent/v1";
 const COMPLETION_SCHEMA: &str = "openwitness.dispatch-outcome/v1";
 const RECEIPT_SCHEMA: &str = "openwitness.dispatch-receipt/v1";
 
+/// Stable business identity selected by the trusted operator and signed in a permit.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusinessOperation {
+    pub tenant: String,
+    pub id: String,
+    pub source_id: String,
+}
+
+impl BusinessOperation {
+    pub fn validate(&self) -> Result<()> {
+        for (field, value) in [("tenant", &self.tenant), ("operation ID", &self.id)] {
+            ensure!(
+                (1..=128).contains(&value.len())
+                    && value.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                    }),
+                "invalid business operation {field}"
+            );
+        }
+        validate_sha256(&self.source_id).context("invalid business operation source ID")
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scope {
@@ -37,6 +62,8 @@ pub struct Scope {
     pub tool: String,
     pub arguments_sha256: String,
     pub policy_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_operation: Option<BusinessOperation>,
 }
 
 impl Scope {
@@ -59,7 +86,29 @@ impl Scope {
         ] {
             validate_sha256(value).with_context(|| format!("invalid dispatch {field} digest"))?;
         }
+        if let Some(operation) = &self.business_operation {
+            operation.validate()?;
+        }
         Ok(())
+    }
+
+    /// Bind a recipient-side retry to the same approved operation across runners.
+    pub fn business_request_sha256(&self) -> Result<Option<String>> {
+        self.business_operation
+            .as_ref()
+            .map(|operation| {
+                let bytes = serde_json::to_vec(&(
+                    "openwitness.business-mutation/v1",
+                    operation,
+                    &self.principal,
+                    &self.artifact_sha256,
+                    &self.interface_sha256,
+                    &self.tool,
+                    &self.arguments_sha256,
+                ))?;
+                Ok(sha256_hex(&bytes))
+            })
+            .transpose()
     }
 }
 
@@ -103,6 +152,10 @@ pub struct VerifiedPermit {
 impl VerifiedPermit {
     pub fn scope(&self) -> &Scope {
         &self.permit.scope
+    }
+
+    pub fn expires_at(&self) -> u64 {
+        self.permit.expires_at
     }
 
     pub fn authorize(&self, expected: &Scope, now: u64) -> Result<()> {
@@ -174,6 +227,24 @@ pub enum Outcome {
     Failed,
 }
 
+/// Identity of the loopback test service selected by the trusted runner.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandTarget {
+    pub address: SocketAddrV4,
+    pub epoch: String,
+}
+
+impl StandTarget {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.address.ip() == &Ipv4Addr::LOCALHOST && self.address.port() != 0,
+            "attribution stand must be an IPv4 loopback endpoint"
+        );
+        validate_sha256(&self.epoch).context("invalid attribution stand epoch")
+    }
+}
+
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Intent {
@@ -182,6 +253,8 @@ pub struct Intent {
     pub issuer: String,
     pub permit_sha256: String,
     pub intent_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution_stand: Option<StandTarget>,
 }
 
 impl Intent {
@@ -198,10 +271,17 @@ impl Intent {
         Subject::validate_name(&self.issuer).context("invalid dispatch intent issuer")?;
         validate_sha256(&self.permit_sha256)?;
         ensure!(self.intent_at > 0, "invalid dispatch intent time");
+        ensure!(
+            self.scope.business_operation.is_none() || self.attribution_stand.is_some(),
+            "business operation requires an attribution stand"
+        );
+        if let Some(stand) = &self.attribution_stand {
+            stand.validate()?;
+        }
         Ok(())
     }
 
-    fn digest(&self) -> Result<String> {
+    pub fn digest(&self) -> Result<String> {
         Ok(sha256_hex(&serde_json::to_vec(self)?))
     }
 }
@@ -272,6 +352,10 @@ pub struct Pending<'store> {
 }
 
 impl Pending<'_> {
+    pub fn intent(&self) -> &Intent {
+        &self.intent
+    }
+
     /// Record the outcome only after receiving a confirmed reply.
     pub fn finish(self, outcome: Outcome, now: u64) -> Result<Receipt> {
         let completion = Completion {
@@ -320,7 +404,24 @@ impl Store {
 
     /// Reserve the exact run and call slot before sending any bytes upstream.
     pub fn begin(&self, permit: &VerifiedPermit, scope: &Scope, now: u64) -> Result<Pending<'_>> {
+        self.begin_with_stand(permit, scope, now, None)
+    }
+
+    pub fn begin_with_stand(
+        &self,
+        permit: &VerifiedPermit,
+        scope: &Scope,
+        now: u64,
+        attribution_stand: Option<StandTarget>,
+    ) -> Result<Pending<'_>> {
         permit.authorize(scope, now)?;
+        ensure!(
+            scope.business_operation.is_none() || attribution_stand.is_some(),
+            "business operation requires an attribution stand"
+        );
+        if let Some(stand) = &attribution_stand {
+            stand.validate()?;
+        }
         let key = record_key(&scope.run_id, &scope.call_id)?;
         match self.record_path(&key, "outcome").symlink_metadata() {
             Ok(_) => anyhow::bail!("dispatch slot already has a recorded outcome"),
@@ -333,6 +434,7 @@ impl Store {
             issuer: permit.permit.issuer.clone(),
             permit_sha256: permit.permit_sha256.clone(),
             intent_at: now,
+            attribution_stand,
         };
         self.write_immutable(&key, "intent", &intent)
             .context("could not reserve dispatch slot")?;
@@ -525,6 +627,7 @@ mod tests {
                     tool: "fixture_update".to_owned(),
                     arguments_sha256: "5".repeat(64),
                     policy_sha256: policy_sha256(&policy)?,
+                    business_operation: None,
                 },
             };
             Ok(Self {
@@ -549,6 +652,41 @@ mod tests {
     fn sealed(permit: &Permit, seed: &str) -> Result<String> {
         let envelope = sign(permit, seed)?;
         Ok(format!("{}\n", serde_json::to_string(&envelope)?))
+    }
+
+    #[test]
+    fn business_fingerprint_separates_request_from_dispatch_attempt() -> Result<()> {
+        let mut fixture = Fixture::new()?;
+        assert_eq!(fixture.permit.scope.business_request_sha256()?, None);
+        fixture.permit.scope.business_operation = Some(BusinessOperation {
+            tenant: "tenant-1".to_owned(),
+            id: "operation-1".to_owned(),
+            source_id: "a".repeat(64),
+        });
+        let persisted = fixture.permit.scope.business_request_sha256()?;
+        let verified = fixture.verified()?;
+        let mut retry = fixture.permit.scope.clone();
+        retry.run_id = "another-run".to_owned();
+        retry.configuration_sha256 = "b".repeat(64);
+        retry.policy_sha256 = "c".repeat(64);
+        assert_eq!(retry.business_request_sha256()?, persisted);
+        assert!(verified.authorize(&retry, 10).is_err());
+        for change in [
+            |scope: &mut Scope| scope.arguments_sha256 = "e".repeat(64),
+            |scope: &mut Scope| scope.artifact_sha256 = "e".repeat(64),
+            |scope: &mut Scope| scope.principal = "other-operator".to_owned(),
+            |scope: &mut Scope| {
+                scope.business_operation.as_mut().unwrap().id = "other-id".to_owned()
+            },
+            |scope: &mut Scope| {
+                scope.business_operation.as_mut().unwrap().source_id = "f".repeat(64);
+            },
+        ] {
+            let mut other = retry.clone();
+            change(&mut other);
+            assert_ne!(other.business_request_sha256()?, persisted);
+        }
+        Ok(())
     }
 
     #[test]

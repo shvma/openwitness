@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+from hashlib import sha256
 import json
 from pathlib import Path
 import selectors
@@ -43,6 +44,120 @@ def gate(cli, catalog):
             if child.poll() is None:
                 child.terminate()
             child.wait(timeout=10)
+
+
+def verify_replay(cli, suite, archive, recorded, artifact, evaluated_at):
+    directory = suite.parent
+    historical = load(recorded)
+    archive_digest = sha256(archive.read_bytes()).hexdigest()
+    suite_digest = command(cli, "replay", "suite-fingerprint", "--suite", suite).strip()
+    require(suite_digest == historical["suite_sha256"], "suite fingerprint differs from the original decision")
+    results = {}
+
+    def replay(
+        name, *options, expected=0, source=archive, policy_digest=suite_digest,
+        decision=recorded, output=None,
+    ):
+        output = output or directory / f"replay-{name}.json"
+        original_output = output.read_bytes() if output.exists() else None
+        command(
+            cli, "replay", "suite-evaluate", "--suite", suite,
+            "--attestations", source, "--attestations-sha256", archive_digest,
+            "--historical-suite-sha256", policy_digest, "--evaluated-at", evaluated_at,
+            "--subject", SUBJECT, "--artifact-sha256", artifact,
+            "--recorded-decision", decision, *options, "--output", output, expected=expected,
+        )
+        results[name] = expected
+        if expected == 2:
+            resulting_output = output.read_bytes() if output.exists() else None
+            require(resulting_output == original_output, f"replay {name} changed the output after rejecting the input")
+            return None
+        report = load(output)
+        require(report["schema"] == "openwitness.suite-policy-replay/v1", "unexpected replay report schema")
+        require(report["evaluated_at"] == evaluated_at, f"replay {name} lost the evaluation time")
+        require(report["attestations_sha256"] == archive_digest, f"replay {name} lost the archive fingerprint")
+        require(report["recorded_decision_matched"] is True, f"replay {name} did not confirm the archived decision")
+        require(report["historical"] == historical, f"replay {name} differs from the recorded decision")
+        return report
+
+    def candidate(name, change_acl=None, rename_label=False):
+        value = load(suite)
+        for scenario in value["scenarios"]:
+            if scenario["id"] == "acl" and change_acl is not None:
+                scenario["policy"] = change_acl.name
+            if scenario["id"] == "label" and rename_label:
+                scenario["id"] = "replacement-label"
+        path = directory / f"replay-{name}.suite.json"
+        save(path, value)
+        return path
+
+    archived = replay("historical")
+    require(archived.get("what_if") is None, "historical replay unexpectedly ran a candidate")
+
+    acl_policy = directory / "acl.policy.json"
+    equivalent_policy = directory / "replay-equivalent-acl.policy.json"
+    equivalent_policy.write_bytes(acl_policy.read_bytes() + b"\n")
+    equivalent = candidate("equivalent", change_acl=equivalent_policy)
+    what_if = replay("equivalent-gate", "--candidate-suite", equivalent, "--require-same-decisions")["what_if"]
+    require(what_if["decision"]["suite_sha256"] != suite_digest, "equivalent policy did not change the fingerprint")
+    require(what_if["decision"]["scenarios"] == historical["scenarios"], "equivalent policy altered decisions")
+    require(not what_if["differences"]["scenarios_changed"], "equivalent policy reported a scenario change")
+
+    revoked_policy = directory / "replay-revoked-acl.policy.json"
+    policy = load(acl_policy)
+    policy["revoked_subjects"] = [artifact]
+    save(revoked_policy, policy)
+    revoked = candidate("revoked", change_acl=revoked_policy)
+    changed = replay("revocation", "--candidate-suite", revoked)
+    blocked = replay("revocation-gate", "--candidate-suite", revoked, "--require-same-decisions", expected=3)
+    replay("nested-policy-output", "--candidate-suite", revoked, expected=2, output=revoked_policy)
+    require(blocked == changed, "the comparison gate altered the revocation report")
+    what_if = changed["what_if"]
+    require(what_if["decision"]["scenarios"]["acl"]["reasons"][0]["code"] == "revoked_subject", "replay missed the new revocation")
+    require(what_if["decision"]["scenarios"]["label"] == historical["scenarios"]["label"], "revocation leaked across scenarios")
+    differences = what_if["differences"]
+    require((differences["historical_status"], differences["what_if_status"]) == ("allow", "deny"), "replay missed the suite status change")
+    require(set(differences["scenarios_changed"]) == {"acl"}, "replay did not report the changed ACL scenario")
+
+    revoked_record = directory / "replay-archived-revocation.decision.json"
+    command(
+        cli, "qualify", "--suite", revoked, "--attestations", archive, "--subject", SUBJECT,
+        "--artifact-sha256", artifact, "--record-evaluation-time", "--output", revoked_record, expected=3,
+    )
+    denied = load(revoked_record)
+    grant_report = directory / "replay-grant-gate.json"
+    command(
+        cli, "replay", "suite-evaluate", "--suite", revoked,
+        "--attestations", archive, "--attestations-sha256", archive_digest,
+        "--historical-suite-sha256", denied["suite_sha256"], "--evaluated-at", denied["evaluated_at"],
+        "--subject", SUBJECT, "--artifact-sha256", artifact, "--recorded-decision", revoked_record,
+        "--candidate-suite", suite, "--require-same-decisions", "--output", grant_report, expected=3,
+    )
+    grant = load(grant_report)
+    require(grant["historical"] == denied, "grant replay lost the prior denial")
+    require(grant["what_if"]["decision"]["status"] == "allow", "grant replay missed a new allow")
+    results["grant-gate"] = 3
+
+    replacement = candidate("replacement", rename_label=True)
+    what_if = replay("replacement-gate", "--candidate-suite", replacement, "--require-same-decisions", expected=3)["what_if"]
+    require(what_if["differences"]["scenarios_removed"] == ["label"], "replay missed a removed scenario")
+    require(what_if["differences"]["scenarios_added"] == ["replacement-label"], "replay missed an added scenario")
+    replacement_decision = what_if["decision"]["scenarios"]["replacement-label"]
+    require(replacement_decision["status"] == "review", "new scenario inherited evidence from a different ID")
+    require(replacement_decision["reasons"][0]["code"] == "missing_attestation", "new scenario did not report missing evidence")
+
+    different_archive = directory / "replay-altered.attestations.json"
+    different_archive.write_bytes(archive.read_bytes() + b"\n")
+    replay("archive-pin-mismatch", source=different_archive, expected=2)
+    replay("suite-pin-mismatch", policy_digest=what_if["decision"]["suite_sha256"], expected=2)
+
+    different_decision = directory / "replay-altered.decision.json"
+    save(different_decision, {**historical, "status": "review"})
+    replay("recorded-decision-mismatch", decision=different_decision, expected=2)
+    different_time = directory / "replay-altered-time.decision.json"
+    save(different_time, {**historical, "evaluated_at": evaluated_at + 1})
+    replay("recorded-time-mismatch", decision=different_time, expected=2)
+    return results
 
 
 def run(bins, output):
@@ -157,6 +272,21 @@ def run(bins, output):
     for decision in decisions["swapped"]["scenarios"].values():
         require(decision["reasons"][0]["code"] == "contract_mismatch", "swapping scenarios did not fail the contract binding")
 
+    archive = consumer / "complete.attestations.json"
+    archived_decision = consumer / "archived-complete.decision.json"
+    command(
+        cli, "qualify", "--suite", suite, "--attestations", archive, "--subject", SUBJECT,
+        "--artifact-sha256", digests["baseline"], "--record-evaluation-time", "--output", archived_decision,
+    )
+    receipt = load(archived_decision)
+    evaluated_at = receipt.pop("evaluated_at")
+    require(type(evaluated_at) is int and evaluated_at > 0, "qualification did not record its evaluation time")
+    require(receipt == decisions["complete"], "recording time changed the admission decision")
+    replay_results = verify_replay(
+        cli, suite, archive, archived_decision,
+        artifact=digests["baseline"], evaluated_at=evaluated_at,
+    )
+
     catalog = consumer / "catalog.json"
     save(catalog, {"schema": "openwitness.gate/v1", "subjects": [{"name": SUBJECT, "suite": "suite.json"}]})
     statuses = {}
@@ -249,12 +379,13 @@ def run(bins, output):
         "suite_sha256": decisions["complete"]["suite_sha256"],
         "cases": list(CASES),
         "decisions": {name: row["status"] for name, row in decisions.items()},
+        "replay_exit_codes": replay_results,
         "http": statuses,
     }
     save(output / "summary.json", summary)
     for name, status in summary["decisions"].items():
         print(f"{name:32} {status}")
-    print(f"{len(statuses)} HTTP cases passed; verification used no external MCP gateway")
+    print(f"{len(statuses)} HTTP cases and {len(replay_results)} replay cases passed without an external MCP gateway")
 
 
 def main():

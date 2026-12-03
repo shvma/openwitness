@@ -4,11 +4,15 @@
 
 A tool can return success while leaving an unexpected permission change or writing the wrong value. OpenWitness runs a declared scenario, measures changes through a separate observer, and signs evidence tied to the measured build. CI and deployment gates can verify that evidence against their own policy.
 
-[Quickstart](#quickstart) · [Verification](#how-verification-works) · [Integrations](#integrations) · [Changelog](projects/openwitness/CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
+[Install](#install) · [Quickstart](#quickstart) · [Verification](#how-verification-works) · [Integrations](#integrations) · [Changelog](projects/openwitness/CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
+
+## Install
+
+The [installation guide](projects/openwitness/docs/install.md) shows how to verify the version-pinned CLI archives, Python wheel, Helm chart and OCI image reference. The CLI bundle installs `openwitness` and `ow-harness`. Use the [0.2.0 release assets](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.2.0) for a packaged installation.
 
 ## Quickstart
 
-Run the demo on Linux or macOS with Rust 1.95 or later and Python 3.9 or later. It uses synthetic data and starts its own local MCP fixture.
+Run the demo on Linux or macOS with Rust 1.95 or later and Python 3.9 or later. The source checkout builds `ow-stand` and `ow-fixture` for the local MCP demos, including PostgreSQL history and failover. For an exact release checkout, clone with `--branch openwitness-v0.2.0`.
 
 ```bash
 git clone https://github.com/shvma/openwitness.git
@@ -39,16 +43,20 @@ An attestation covers the recorded scenario and its observation window. For obse
 | Use case | Start here |
 | --- | --- |
 | Gate a tool release in CI or query a decision from Python | [Admission API](projects/openwitness/docs/platform.md) · [Python SDK](projects/openwitness/docs/sdk.md) |
+| Preview a candidate policy against archived suite results | [Offline suite replay](projects/openwitness/docs/qualification.md#пересчитать-историческое-решение-набора) |
 | Admit a digest-pinned Pod image | [Kubernetes webhook and Helm](projects/openwitness/docs/kubernetes.md) |
 | Qualify an isolated image with monitored egress | [Docker OCI pilot](projects/openwitness/docs/oci-pilot.md) |
 | Require approval for a particular MCP call | [Guarded calls](projects/openwitness/docs/dispatch.md) |
+| Attribute a write after an overlapping change or a lost MCP reply | [Local attribution fixture](projects/openwitness/docs/dispatch.md#атрибуция-записи-в-локальном-стенде) |
+| Detect ACL changes between snapshots before admitting a build | [PostgreSQL history pilot](projects/openwitness/docs/history.md) |
+| Resume an approved write after synchronous PostgreSQL failover | [HTTP recipient and failover pilot](projects/openwitness/docs/failover.md) |
 | Correlate actions, approvals, and observed effects | [Signed action journal](projects/openwitness/docs/provenance.md) |
 
-[OpenShell](https://github.com/ai-openshell/openshell) isolates agent workloads. [OpenAPPA](https://github.com/archestra-ai/OpenAPPA) checks information flow before tool calls. OpenWitness verifies effects for a measured build and can correlate them with supported OpenShell logs and OpenAPPA decision records.
+OpenShell isolates agent workloads and OpenAPPA checks information flow before tool calls. OpenWitness verifies effects for a measured build and can correlate them with supported OpenShell logs and OpenAPPA decision records. [OpenShell](https://docs.nvidia.com/openshell/) · [OpenAPPA](https://github.com/archestra-ai/OpenAPPA)
 
 ## Project status
 
-The source demo, Docker pilot, and Kubernetes admission path have been exercised in local environments. Integration with an authenticated external MCP gateway still needs a pilot. See [CI runs](https://github.com/shvma/openwitness/actions/workflows/openwitness.yml) for automated checks and the [installation guide](projects/openwitness/docs/install.md) for verified distribution.
+The source demos exercise guarded MCP calls, PostgreSQL history, idempotent writes and controlled failover with a separate loopback HTTP recipient. The Docker and Kubernetes admission paths have also been exercised locally. An authenticated external MCP gateway, remote recipient transport and automated failover remain integration work. [CI runs](https://github.com/shvma/openwitness/actions/workflows/openwitness.yml) · [Security review](projects/openwitness/docs/security-review.md)
 
 ## Contributing
 

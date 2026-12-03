@@ -12,7 +12,7 @@ python3 -m venv /tmp/openwitness-sdk-env
   --require-hashes -r scripts/python-build-requirements.txt
 /tmp/openwitness-sdk-env/bin/python -m pip wheel --no-build-isolation --no-deps \
   --wheel-dir /tmp/openwitness-wheels sdk/python
-/tmp/openwitness-sdk-env/bin/python -m pip install --no-deps /tmp/openwitness-wheels/openwitness_sdk-0.1.0-py3-none-any.whl
+/tmp/openwitness-sdk-env/bin/python -m pip install --no-deps /tmp/openwitness-wheels/openwitness_sdk-0.2.0-py3-none-any.whl
 cargo build --locked -p ow-platform -p ow-harness -p ow-fixture -p ow-stand
 OPENWITNESS_TEST_BIN_DIR="$PWD/target/debug" \
   /tmp/openwitness-sdk-env/bin/python -B -m unittest discover -s sdk/python/tests -v

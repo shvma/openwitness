@@ -1,3 +1,4 @@
+mod attribution;
 mod budget;
 mod dispatch_run;
 mod mcp;
@@ -10,7 +11,8 @@ use mcp::{Client, MAX_JSON_BYTES, Protocol, Response, SCHEMA_VALIDATION_PROFILE,
 use observer::{Observer, read_environment, start_stand};
 use ow_core::effects::parse_exact_json;
 use ow_core::interface::sha256_hex;
-use ow_platform::{digest_file, dispatch::Outcome, read_file_limited, release::unix_time};
+use ow_platform::dispatch::{BusinessOperation, Outcome, StandTarget};
+use ow_platform::{digest_file, read_file_limited, release::unix_time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +43,14 @@ ow-harness guard-plan --scenario FILE --output FILE --run-id ID
     --principal ID --dispatch-policy FILE [--observer NAME=EXECUTABLE]...
     [--env NAME]... [--observer-env NAME]... [--observer-context NAME=VALUE]...
     [--timeout-ms N] [--run-timeout-ms N] [--mcp-protocol VERSION] -- MCP_EXECUTABLE [ARG]...
+Loopback attribution with guard-plan and guarded run:
+    --attribution-stand ADDRESS --attribution-epoch EPOCH
+    Run reads OW_STAND_CONTROLLER_TOKEN without forwarding it to the MCP process.
+    For one idempotent PostgreSQL-backed call, use all three options:
+    --operation-tenant TENANT --operation-id ID --operation-source SOURCE_ID
+ow-harness check-attribution --store DIR --run-id ID --call-id ID
+    --attribution-stand ADDRESS --attribution-epoch EPOCH
+    Reads OW_STAND_READER_TOKEN and emits a JSON report to stdout.
 ow-harness plan --scenario FILE --output FILE
     [--observer NAME=EXECUTABLE]... [--env NAME]... [--observer-env NAME]...
     [--observer-context NAME=VALUE]... [--mcp-protocol VERSION] -- MCP_EXECUTABLE [ARG]...
@@ -95,6 +105,7 @@ struct Options {
     environment: BTreeMap<String, String>,
     observer_environment: BTreeMap<String, String>,
     server: Vec<String>,
+    business_operation: Option<BusinessOperation>,
 }
 
 struct Plan {
@@ -110,6 +121,8 @@ struct Plan {
     inputs: BTreeSet<PathBuf>,
     measured: BTreeMap<PathBuf, String>,
     stand: Option<Child>,
+    attribution_stand: Option<StandTarget>,
+    business_operation: Option<BusinessOperation>,
 }
 
 struct DemoInputs {
@@ -160,6 +173,9 @@ async fn main() -> Result<()> {
     if matches!(mode.as_str(), "--help" | "-h" | "help") {
         println!("{USAGE}");
         return Ok(());
+    }
+    if mode == "check-attribution" {
+        return attribution::check(args).await;
     }
     let options = Options::parse(mode, args)?;
     if options.mode == "demo-plan" {
@@ -302,6 +318,7 @@ impl Options {
             environment: BTreeMap::new(),
             observer_environment: BTreeMap::new(),
             server: Vec::new(),
+            business_operation: None,
         };
         while let Some(flag) = args.next() {
             if flag == "--" {
@@ -361,6 +378,12 @@ impl Options {
                 "output" | "scenario" => options.put(name, value)?,
                 "mcp-protocol" if stdio => options.put(name, value)?,
                 "dispatch" if options.mode == "run" => options.put(name, value)?,
+                "attribution-stand" | "attribution-epoch" | "operation-tenant" | "operation-id"
+                | "operation-source"
+                    if matches!(options.mode.as_str(), "guard-plan" | "run") =>
+                {
+                    options.put(name, value)?
+                }
                 "dispatch-policy" | "principal" if options.mode == "guard-plan" => {
                     options.put(name, value)?
                 }
@@ -388,6 +411,51 @@ impl Options {
                 !options.flags.contains_key("docker-socket"),
                 "dispatch authorization requires a directly measured MCP launcher"
             );
+        }
+        let stand = options.flags.contains_key("attribution-stand");
+        let epoch = options.flags.contains_key("attribution-epoch");
+        ensure!(
+            stand == epoch,
+            "--attribution-stand and --attribution-epoch are both required"
+        );
+        if ["operation-tenant", "operation-id", "operation-source"]
+            .iter()
+            .any(|name| options.flags.contains_key(*name))
+        {
+            ensure!(
+                stand,
+                "business operation flags require an attribution stand"
+            );
+            let operation = BusinessOperation {
+                tenant: options.required("operation-tenant")?.to_owned(),
+                id: options.required("operation-id")?.to_owned(),
+                source_id: options.required("operation-source")?.to_owned(),
+            };
+            operation.validate()?;
+            options.business_operation = Some(operation);
+        }
+        if stand {
+            ensure!(
+                options.mode == "guard-plan" || options.flags.contains_key("dispatch"),
+                "attribution requires guarded dispatch"
+            );
+            for name in [
+                attribution::CONTROLLER_TOKEN,
+                attribution::READER_TOKEN,
+                attribution::WRITER_TOKEN,
+                ow_stand::history::DATABASE_URL,
+                "OW_HISTORY_ADMIN_DATABASE_URL",
+                "OW_HISTORY_OBSERVER_DATABASE_URL",
+                "OW_HISTORY_WRITER_DATABASE_URL",
+                ow_stand::recipient::ADDRESS_ENV,
+                ow_stand::recipient::TOKEN_ENV,
+            ] {
+                ensure!(
+                    !options.environment.contains_key(name)
+                        && !options.observer_environment.contains_key(name),
+                    "{name} cannot be forwarded to a subprocess during attribution"
+                );
+            }
         }
         options.validate_docker_transport()?;
         if options.flags.contains_key("observer-env-stdin") {
@@ -612,10 +680,15 @@ fn write_requirements(path: &Path, scenario: &str, configuration: &str) -> Resul
 impl Plan {
     async fn load(options: &Options, deadline: Duration) -> Result<Self> {
         let protocol = options.protocol()?;
+        let attribution_stand = options
+            .flags
+            .get("attribution-stand")
+            .map(|address| attribution::target(address, options.required("attribution-epoch")?))
+            .transpose()?;
         let mut inputs = BTreeSet::new();
         let mut measured = BTreeMap::new();
         let mut observers = BTreeMap::new();
-        let (scenario, scenario_hash, executable, arguments, environment, config, stand) =
+        let (scenario, scenario_hash, executable, arguments, environment, mut config, stand) =
             if options.mode == "demo" {
                 let demo = DemoInputs::load(options)?;
                 measured.insert(demo.stand.clone(), demo.stand_hash.clone());
@@ -724,6 +797,20 @@ impl Plan {
                     None,
                 )
             };
+        if let Some(target) = &attribution_stand {
+            for step in &scenario.steps {
+                attribution::mutation(&step.tool, &step.arguments)
+                    .with_context(|| format!("validate attribution for step {}", step.id))?;
+            }
+            config["attribution_stand"] = serde_json::to_value(target)?;
+        }
+        if let Some(operation) = &options.business_operation {
+            ensure!(
+                scenario.steps.len() == 1,
+                "a business operation requires exactly one scenario call"
+            );
+            config["business_operation"] = serde_json::to_value(operation)?;
+        }
         inputs.extend(measured.keys().cloned());
         Ok(Self {
             protocol,
@@ -738,6 +825,8 @@ impl Plan {
             inputs,
             measured,
             stand,
+            attribution_stand,
+            business_operation: options.business_operation.clone(),
         })
     }
 
@@ -806,6 +895,11 @@ impl Plan {
         include_transcript: bool,
         guard: Option<&GuardedRun>,
     ) -> Result<RunOutput> {
+        let controller = self
+            .attribution_stand
+            .as_ref()
+            .map(attribution::Controller::load)
+            .transpose()?;
         let mut client = self.start_client(timing.operation_timeout).await?;
         let (interface_hash, tools_list, tools) = client.tool_list().await?;
         let schemas = self.validate_schemas(&tools)?;
@@ -850,6 +944,8 @@ impl Plan {
                 &mut observation_budget,
             )
             .await?;
+            let mut params = json!({"name":step.tool,"arguments":step.arguments});
+            let mut grant = None;
             let pending = if let Some(guard) = guard {
                 let (latest, _, _) = client.tool_list().await?;
                 ensure!(
@@ -861,9 +957,30 @@ impl Plan {
                 let scope = &scopes[&call_id];
                 let pending = guard
                     .store
-                    .begin(permit, scope, unix_time()?)
+                    .begin_with_stand(permit, scope, unix_time()?, self.attribution_stand.clone())
                     .with_context(|| format!("record dispatch intent for call {call_id}"))?;
                 permit.authorize(scope, unix_time()?)?;
+                if let Some(controller) = &controller {
+                    let mutation = attribution::mutation(&step.tool, &step.arguments)?;
+                    let remaining = timing
+                        .finishes_by
+                        .saturating_duration_since(Instant::now())
+                        .min(timing.operation_timeout + attribution::STAND_TIMEOUT);
+                    ensure!(
+                        !remaining.is_zero(),
+                        "overall run timed out before arming attribution"
+                    );
+                    // Grants have whole-second Unix expiry, capped by the signed permit.
+                    let expires_at = permit
+                        .expires_at()
+                        .min(unix_time()?.saturating_add(remaining.as_secs() + 1));
+                    let armed = controller
+                        .arm(pending.intent(), mutation, expires_at)
+                        .await?;
+                    params = controller.call_params(params, &armed);
+                    grant = Some(armed);
+                    permit.authorize(scope, unix_time()?)?;
+                }
                 ensure!(
                     Instant::now() < timing.finishes_by,
                     "overall run timed out before dispatch"
@@ -872,34 +989,38 @@ impl Plan {
             } else {
                 None
             };
-            let response = client
-                .request(
-                    "tools/call",
-                    json!({"name":step.tool,"arguments":step.arguments}),
-                )
-                .await?;
+            let response = client.request("tools/call", params).await;
             let received_at = Instant::now();
-            let (status, response_key, response) = match response {
-                Response::Result(result) => {
-                    let success = schemas[&step.tool].result_succeeded(&result);
-                    (
-                        if success { "succeeded" } else { "failed" },
-                        "result",
-                        result,
-                    )
-                }
-                Response::Error(error) => ("failed", "error", error),
-            };
-            if let Some(pending) = pending {
-                let outcome = if status == "succeeded" {
-                    Outcome::Succeeded
-                } else {
-                    Outcome::Failed
+            let recorded = response.and_then(|response| {
+                let result = match response {
+                    Response::Result(result) => {
+                        let success = schemas[&step.tool].result_succeeded(&result);
+                        (
+                            if success { "succeeded" } else { "failed" },
+                            "result",
+                            result,
+                        )
+                    }
+                    Response::Error(error) => ("failed", "error", error),
                 };
-                pending
-                    .finish(outcome, unix_time()?)
-                    .with_context(|| format!("record dispatch outcome for call {call_id}"))?;
-            }
+                if let Some(pending) = pending {
+                    let outcome = if result.0 == "succeeded" {
+                        Outcome::Succeeded
+                    } else {
+                        Outcome::Failed
+                    };
+                    pending
+                        .finish(outcome, unix_time()?)
+                        .with_context(|| format!("record dispatch outcome for call {call_id}"))?;
+                }
+                Ok(result)
+            });
+            let closure = match (&controller, grant) {
+                (Some(controller), Some(grant)) => controller.disarm(grant).await,
+                _ => Ok(()),
+            };
+            let (status, response_key, response) = recorded?;
+            closure?;
             if let Some(wait) = step.after_wait_ms.filter(|wait| *wait > 0) {
                 timing
                     .wait_until(received_at + Duration::from_millis(wait))

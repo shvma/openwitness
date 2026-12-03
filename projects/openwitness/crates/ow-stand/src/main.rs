@@ -9,9 +9,19 @@ use std::time::Duration;
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let unavailable = match args.as_slice() {
+        [command] if command == "serve-attribution" => return ow_stand::attribution::serve(),
+        [command] if command == "serve-recipient" => return ow_stand::recipient::serve(),
+        [command, ..]
+            if matches!(command.as_str(), "serve-history" | "serve-history-http")
+                || command.starts_with("history-") =>
+        {
+            return ow_stand::history::execute(&args);
+        }
         [command] if command == "serve" => false,
         [command, flag] if command == "serve" && flag == "--observer-unavailable" => true,
-        _ => bail!("usage: ow-stand serve [--observer-unavailable]"),
+        _ => bail!(
+            "usage: ow-stand serve [--observer-unavailable] | serve-attribution | serve-history | serve-recipient | serve-history-http | history-init | history-upgrade | history-open | history-close | history-read"
+        ),
     };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .context("bind test service to an ephemeral port on 127.0.0.1")?;

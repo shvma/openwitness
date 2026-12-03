@@ -57,6 +57,10 @@ jobs:
           python3 -B scripts/suite-demo.py --output "${RUNNER_TEMP}/ow-suite"
           python3 -B scripts/provenance-demo.py --output "${RUNNER_TEMP}/ow-provenance"
           python3 -B scripts/dispatch-demo.py --output "${RUNNER_TEMP}/ow-dispatch"
+      - name: Verify admission against PostgreSQL change history
+        run: python3 -B scripts/run-history-demo.py --output "${RUNNER_TEMP}/ow-history"
+      - name: Verify recipient write reuse after PostgreSQL failover
+        run: python3 -B scripts/run-failover-demo.py --output "${RUNNER_TEMP}/ow-failover"
       - name: Install and test the Python SDK
         run: |
           /usr/bin/python3.12 -m venv "${RUNNER_TEMP}/ow-sdk-env"
@@ -94,6 +98,8 @@ jobs:
             ${{ runner.temp }}/ow-suite/
             ${{ runner.temp }}/ow-provenance/summary.json
             ${{ runner.temp }}/ow-dispatch/summary.json
+            ${{ runner.temp }}/ow-history/summary.json
+            ${{ runner.temp }}/ow-failover/summary.json
   dependency-advisories:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04

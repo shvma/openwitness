@@ -1,10 +1,11 @@
-//! CLI for offline, single-scenario release policy replay.
+//! CLI for offline replay of release decisions.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use clap::{Args, Subcommand};
-use ow_platform::{read_text, release::ReleasePolicy, replay, write_json};
+use ow_platform::{read_text, release::ReleasePolicy, replay, suite::SuitePolicy, write_json};
 
 #[derive(Args)]
 pub(crate) struct PolicyFiles {
@@ -56,17 +57,62 @@ pub(crate) struct EvaluateArgs {
     output: Option<PathBuf>,
 }
 
+#[derive(Args)]
+pub(crate) struct SuiteEvaluateArgs {
+    /// Historical suite and its referenced policy files.
+    #[arg(long)]
+    suite: PathBuf,
+    #[command(flatten)]
+    subject: super::SubjectArgs,
+    /// Exact archived suite-attestations JSON.
+    #[arg(long)]
+    attestations: PathBuf,
+    /// Expected SHA-256 of the archived evidence file.
+    #[arg(long)]
+    attestations_sha256: String,
+    /// Expected fingerprint of the independently archived historical suite.
+    #[arg(long)]
+    historical_suite_sha256: String,
+    /// Historical evaluation time in whole UNIX seconds.
+    #[arg(long)]
+    evaluated_at: u64,
+    /// Require the recomputation to match this archived qualification decision.
+    #[arg(long)]
+    recorded_decision: Option<PathBuf>,
+    #[arg(long)]
+    candidate_suite: Option<PathBuf>,
+    /// Write the report and exit 3 if decisions or required scenarios change.
+    #[arg(long, requires = "candidate_suite")]
+    require_same_decisions: bool,
+    #[arg(long)]
+    output: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Command {
     /// Validate a single-scenario policy and print its exact revision fingerprint.
     Fingerprint(PolicyFiles),
     /// Recompute an archived decision and optionally evaluate a candidate policy.
     Evaluate(Box<EvaluateArgs>),
+    /// Validate a suite and print the fingerprint of its loaded policies.
+    SuiteFingerprint {
+        #[arg(long)]
+        suite: PathBuf,
+    },
+    /// Recompute an archived suite decision and optionally compare a candidate suite.
+    SuiteEvaluate(Box<SuiteEvaluateArgs>),
 }
 
 pub(crate) fn run(command: Command) -> Result<u8> {
     match command {
         Command::Fingerprint(files) => println!("{}", replay::fingerprint(&files.load()?)),
+        Command::SuiteFingerprint { suite } => {
+            println!(
+                "{}",
+                replay::suite_fingerprint(&SuitePolicy::load_for_replay(&suite)?)
+            );
+        }
+        Command::SuiteEvaluate(arguments) => return evaluate_suite(*arguments),
         Command::Evaluate(arguments) => {
             let EvaluateArgs {
                 historical,
@@ -119,4 +165,64 @@ pub(crate) fn run(command: Command) -> Result<u8> {
         }
     }
     Ok(0)
+}
+
+fn evaluate_suite(arguments: SuiteEvaluateArgs) -> Result<u8> {
+    let SuiteEvaluateArgs {
+        suite,
+        subject,
+        attestations,
+        attestations_sha256,
+        historical_suite_sha256,
+        evaluated_at,
+        recorded_decision,
+        candidate_suite,
+        require_same_decisions,
+        output,
+    } = arguments;
+    let historical = SuitePolicy::load_for_replay(&suite)?;
+    let candidate = candidate_suite
+        .as_deref()
+        .map(SuitePolicy::load_for_replay)
+        .transpose()?;
+
+    let mut inputs = vec![suite.as_path(), attestations.as_path()];
+    inputs.extend(subject.artifact.as_deref());
+    inputs.extend(recorded_decision.as_deref());
+    inputs.extend(historical.input_paths().iter().map(PathBuf::as_path));
+    inputs.extend(candidate_suite.as_deref());
+    if let Some(candidate) = &candidate {
+        inputs.extend(candidate.input_paths().iter().map(PathBuf::as_path));
+    }
+    super::protect_output(output.as_deref(), &inputs)?;
+    if let Some(path) = &output {
+        match path.symlink_metadata() {
+            Ok(metadata) => ensure!(
+                metadata.is_file(),
+                "suite replay output must be a regular file"
+            ),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    let archived = recorded_decision.as_deref().map(super::load).transpose()?;
+    let report = replay::evaluate_suite(
+        &historical,
+        candidate.as_ref(),
+        replay::SuiteInputs {
+            subject: subject.resolve()?,
+            attestations_text: &read_text(&attestations)?,
+            attestations_sha256: &attestations_sha256,
+            historical_suite_sha256: &historical_suite_sha256,
+            evaluated_at,
+            recorded_decision: archived.as_ref(),
+        },
+    )?;
+    write_json(output.as_deref(), &report)?;
+    Ok(if require_same_decisions && report.decisions_changed() {
+        3
+    } else {
+        0
+    })
 }

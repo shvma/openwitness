@@ -1,7 +1,11 @@
 //! Client and wire format for the loopback-only demo service.
 
+pub mod attribution;
+pub mod history;
+pub mod recipient;
+
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
@@ -84,11 +88,15 @@ pub fn write_message(mut writer: impl Write, message: &impl Serialize) -> Result
 }
 
 pub fn request(address: SocketAddrV4, token: String, operation: Operation) -> Result<Reply> {
+    exchange(address, &Request { token, operation })
+}
+
+fn exchange<T: DeserializeOwned>(address: SocketAddrV4, message: &impl Serialize) -> Result<T> {
     ensure!(address.ip() == &Ipv4Addr::LOCALHOST, "loopback required");
     let mut stream = TcpStream::connect_timeout(&address.into(), DEADLINE)?;
     stream.set_read_timeout(Some(DEADLINE))?;
     stream.set_write_timeout(Some(DEADLINE))?;
-    write_message(&mut stream, &Request { token, operation })?;
+    write_message(&mut stream, message)?;
     let reply = read_message(&mut BufReader::new(stream))?.context("empty service reply")?;
     Ok(serde_json::from_slice(&reply)?)
 }

@@ -13,6 +13,7 @@ import re
 import subprocess
 import tarfile
 import tempfile
+from typing import NamedTuple, Optional
 
 from install import BUNDLE_FILES, TAG_PREFIX, TARGETS, VERSION_PATTERN, bundle_name, sha256
 
@@ -30,6 +31,7 @@ SUPPORTED_LICENSES = {
     "(MIT OR Apache-2.0) AND Unicode-3.0",
     "Apache-2.0",
     "Apache-2.0 OR BSL-1.0",
+    "Apache-2.0 OR BSL-1.0 OR MIT",
     "Apache-2.0 OR MIT",
     "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
     "Apache-2.0/MIT",
@@ -42,25 +44,51 @@ SUPPORTED_LICENSES = {
     "MIT/Apache-2.0",
     "Unlicense OR MIT",
     "Zlib",
+    "Zlib OR Apache-2.0 OR MIT",
 }
 SUPPLEMENTAL_LICENSE_DIR = Path(__file__).resolve().with_name("licenses")
-JSONSCHEMA_LICENSE = (
+
+
+class SupplementalLicense(NamedTuple):
+    repository: str
+    commit: str
+    filename: str
+    sha256: str
+    expression: str = "MIT"
+    crate_directory: str = "crates/{name}"
+    upstream_file: str = "LICENSE"
+    selected_license: Optional[str] = None
+
+
+JSONSCHEMA_LICENSE = SupplementalLicense(
     "https://github.com/Stranger6667/jsonschema",
     "55ac1664384793c5d3b20745d3f9c169dfe2c06f",
     "jsonschema.LICENSE",
     "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038",
 )
-SIMD_LICENSE = (
+SIMD_LICENSE = SupplementalLicense(
     "https://github.com/Nugine/simd",
     "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
     "nugine-simd.LICENSE",
     "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
+)
+OBJC2_LICENSE = SupplementalLicense(
+    "https://github.com/madsmtm/objc2",
+    "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "objc2.LICENSE.md",
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+    expression="Zlib OR Apache-2.0 OR MIT",
+    crate_directory="framework-crates/{name}",
+    upstream_file="LICENSE.md",
+    selected_license="Apache-2.0",
 )
 SUPPLEMENTAL_LICENSES = {
     ("jsonschema-regex", "0.58.6"): JSONSCHEMA_LICENSE,
     ("jsonschema-value", "0.58.6"): JSONSCHEMA_LICENSE,
     ("uuid-simd", "0.8.0"): SIMD_LICENSE,
     ("vsimd", "0.8.0"): SIMD_LICENSE,
+    ("objc2-core-foundation", "0.3.2"): OBJC2_LICENSE,
+    ("objc2-system-configuration", "0.3.2"): OBJC2_LICENSE,
 }
 
 
@@ -110,25 +138,26 @@ def dependency_packages(target, release_packages):
 def supplemental_license(package, directory):
     name, version = package["name"], package["version"]
     source = SUPPLEMENTAL_LICENSES.get((name, version))
-    if source is None or package["license"] != "MIT":
+    if source is None or package["license"] != source.expression:
         raise ValueError(f"no bundled license text for {name} {version}")
-    repository, commit, filename, digest = source
     metadata = json.loads((directory / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
     if (
-        package["repository"] != repository
-        or metadata.get("git") != {"sha1": commit}
-        or metadata.get("path_in_vcs") != f"crates/{name}"
+        package["repository"] != source.repository
+        or metadata.get("git") != {"sha1": source.commit}
+        or metadata.get("path_in_vcs") != source.crate_directory.format(name=name)
     ):
         raise ValueError(f"supplemental license source differs for {name} {version}")
-    contents = (SUPPLEMENTAL_LICENSE_DIR / filename).read_bytes()
-    if hashlib.sha256(contents).hexdigest() != digest:
+    contents = (SUPPLEMENTAL_LICENSE_DIR / source.filename).read_bytes()
+    if hashlib.sha256(contents).hexdigest() != source.sha256:
         raise ValueError(f"supplemental license checksum differs for {name} {version}")
-    return (
-        f"--- {filename} ---",
-        f"Upstream license {repository}/blob/{commit}/LICENSE",
-        f"SHA-256 {digest}",
-        contents.decode("utf-8").rstrip(),
-    )
+    notice = [
+        f"--- {source.filename} ---",
+        f"Upstream license {source.repository}/blob/{source.commit}/{source.upstream_file}",
+        f"SHA-256 {source.sha256}",
+    ]
+    if source.selected_license:
+        notice.append(f"Distributed under {source.selected_license}. See the included LICENSE.")
+    return (*notice, contents.decode("utf-8").rstrip())
 
 
 def notices(target, release_packages=RELEASE_PACKAGES):

@@ -5,9 +5,24 @@ This file records changes that affect OpenWitness users and operators. Versions 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
+This pilot adds write attribution and history-based admission for guarded MCP calls. It also checks that a fresh dispatch can recover the original receipt after losing the MCP response and promoting a synchronous PostgreSQL standby.
+
 ### Added
 
 - A contributor guide and issue forms for bug reports and feature requests.
+- Offline replay of signed scenario suites, with per-scenario decisions under a candidate policy and an optional CI gate for changes.
+- Write attribution for guarded MCP calls. The Rust fixture ties the committed revision to the exact dispatch intent and can reconcile a lost reply.
+- A PostgreSQL history pilot that uses signed observation windows to detect temporary ACL changes and report gaps in coverage.
+- Idempotency across guarded runs and stand replicas. PostgreSQL returns the committed receipt for a matching business key and rejects conflicts.
+- A separate loopback HTTP recipient and a physical PostgreSQL failover test. After the old primary is stopped and a synchronous standby is promoted, a retry with a new run ID returns the original receipt without another revision.
+
+### Pilot scope
+
+The CLI bundle contains `openwitness` and `ow-harness`. Build `ow-stand` and `ow-fixture` from the 0.2.0 source checkout for the local demos.
+
+The failover fixture covers `set_label`, one active writer, and a standby that already applied the original write and its key. An authenticated external MCP gateway, remote recipient transport and automated failover remain separate integration work.
 
 ## [0.1.0] - 2026-12-03
 
