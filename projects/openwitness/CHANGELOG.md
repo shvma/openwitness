@@ -5,6 +5,13 @@ This file records changes that affect OpenWitness users and operators. Versions 
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-07
+
+### Security
+
+- Updated `serde_json` to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+- Made Rust dependency advisory checks part of pull request and branch qualification, with a daily scheduled check.
+
 ## [0.2.0] - 2026-12-03
 
 This pilot adds write attribution and history-based admission for guarded MCP calls. It also checks that a fresh dispatch can recover the original receipt after losing the MCP response and promoting a synchronous PostgreSQL standby.

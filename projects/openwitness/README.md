@@ -13,7 +13,7 @@ OpenWitness проверяет, какие изменения MCP-инструм
 
 ## Первый сквозной прогон
 
-Нужны Rust 1.95.0 или новее и Python 3. Локальные стенды используют `ow-fixture` и `ow-stand` из исходного дерева. Для прогона точной версии выберите тег `openwitness-v0.2.0`. Запуск из каталога OpenWitness.
+Нужны Rust 1.95.0 или новее и Python 3. Локальные стенды используют `ow-fixture` и `ow-stand` из исходного дерева. Для прогона точной версии выберите тег `openwitness-v0.2.1`. Запуск из каталога OpenWitness.
 
 ```bash
 cargo build --locked -p ow-platform -p ow-harness -p ow-fixture -p ow-stand

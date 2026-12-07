@@ -11,18 +11,10 @@ on:
       - '.github/workflows/openwitness.yml'
       - '.github/workflows/openwitness-release.yml'
   pull_request:
-    paths:
-      - 'projects/openwitness/**'
-      - 'README.md'
-      - 'CONTRIBUTING.md'
-      - 'SECURITY.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/workflows/openwitness.yml'
-      - '.github/workflows/openwitness-release.yml'
   workflow_dispatch:
   workflow_call:
   schedule:
-    - cron: '41 5 * * 2'
+    - cron: '41 5 * * *'
 
 permissions:
   contents: read
@@ -30,6 +22,7 @@ permissions:
 jobs:
   qualification:
     if: github.event_name != 'schedule'
+    needs: dependency-advisories
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -102,7 +95,6 @@ jobs:
             ${{ runner.temp }}/ow-history/summary.json
             ${{ runner.temp }}/ow-failover/summary.json
   dependency-advisories:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

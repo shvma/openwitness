@@ -8,11 +8,11 @@ A tool can return success while leaving an unexpected permission change or writi
 
 ## Install
 
-The [installation guide](projects/openwitness/docs/install.md) shows how to verify the version-pinned CLI archives, Python wheel, Helm chart and OCI image reference. The CLI bundle installs `openwitness` and `ow-harness`. Use the [0.2.0 release assets](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.2.0) for a packaged installation.
+The [installation guide](projects/openwitness/docs/install.md) shows how to verify the version-pinned CLI archives, Python wheel, Helm chart and OCI image reference. The CLI bundle installs `openwitness` and `ow-harness`. Use the [0.2.1 release assets](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.2.1) for a packaged installation.
 
 ## Quickstart
 
-Run the demo on Linux or macOS with Rust 1.95 or later and Python 3.9 or later. The source checkout builds `ow-stand` and `ow-fixture` for the local MCP demos, including PostgreSQL history and failover. For an exact release checkout, clone with `--branch openwitness-v0.2.0`.
+Run the demo on Linux or macOS with Rust 1.95 or later and Python 3.9 or later. The source checkout builds `ow-stand` and `ow-fixture` for the local MCP demos, including PostgreSQL history and failover. For an exact release checkout, clone with `--branch openwitness-v0.2.1`.
 
 ```bash
 git clone https://github.com/shvma/openwitness.git
