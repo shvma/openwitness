@@ -10,8 +10,8 @@ import subprocess
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--resource", choices=["fixture-state"], required=True)
-    parser.parse_args()
+    parser.add_argument("--resource", choices=["fixture-container", "fixture-state"], required=True)
+    args = parser.parse_args()
     if os.environ.get("OW_TEST_OBSERVER_CANARY") != "ow-test-reader":
         raise SystemExit("observer canary unavailable")
     container = os.environ["OW_OCI_CONTAINER_ID"]
@@ -22,7 +22,12 @@ def main():
     ]
 
     info, = json.loads(subprocess.check_output([*engine, "inspect", container], text=True, timeout=4))
-    if info["Id"] != container or not info["State"]["Running"]:
+    if info["Id"] != container:
+        raise SystemExit("container ID does not match the requested ID")
+    if args.resource == "fixture-container":
+        print(json.dumps({"id": info["Id"], "status": info["State"]["Status"]}))
+        return
+    if not info["State"]["Running"]:
         raise SystemExit("container not running")
     rows = subprocess.check_output([*engine, "top", container, "-eo", "pid,args"], text=True, timeout=4)
     labels = []

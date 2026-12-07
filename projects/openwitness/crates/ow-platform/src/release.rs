@@ -143,18 +143,13 @@ impl ReleasePolicy {
         &self,
         subject: String,
         image: &OciImageIdentity,
-        envelope: &Envelope,
+        envelope: Option<&Envelope>,
         now: u64,
         budget: &mut VerificationBudget,
     ) -> Result<Decision> {
-        self.decide_oci_profile_with_budget(
-            subject,
-            image,
-            Some(envelope),
-            now,
-            budget,
-            |evidence| crate::oci::effect_evidence(evidence, image),
-        )
+        self.decide_oci_profile_with_budget(subject, image, envelope, now, budget, |evidence| {
+            crate::oci::effect_evidence(evidence, image)
+        })
     }
 
     fn decide_oci_profile(

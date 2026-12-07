@@ -11,7 +11,7 @@ import tempfile
 
 
 DIRECTORY = Path(__file__).resolve().parent
-RESOURCE = "Example/Tracker#12@6879012345"
+RESOURCE = "Example/Tracker#12@6879012345:1296269:51"
 STEP = {"id": "review", "tool": "review", "arguments": {}}
 SOURCE = {"observer": "github-reader", "resource": RESOURCE}
 
@@ -53,6 +53,8 @@ def main():
             ("missing", 4, "uncheckable", "unavailable"),
             ("truncated", 4, "uncheckable", "unavailable"),
             ("different-issue", 4, "uncheckable", "unavailable"),
+            ("different-repository", 4, "uncheckable", "unavailable"),
+            ("different-owner", 4, "uncheckable", "unavailable"),
         ):
             output = temporary / f"observations-{case}.json"
             environment["OPENWITNESS_MOCK_GITHUB"] = case

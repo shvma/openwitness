@@ -2,10 +2,34 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::Subcommand;
-use ow_core::interface::sha256_hex;
+use clap::{Args, Subcommand};
+use ow_core::{effects::Contract, interface::sha256_hex};
 use ow_platform::{create_new, incident_bundle, parse_json, read_text, write_json};
 use zeroize::Zeroizing;
+
+#[derive(Args)]
+pub(crate) struct BundleInput {
+    #[arg(long)]
+    bundle: PathBuf,
+    #[arg(long)]
+    bundle_sha256: String,
+    #[arg(long)]
+    export_public_key: PathBuf,
+    #[arg(long)]
+    require_observation: bool,
+}
+
+impl BundleInput {
+    fn verify(&self) -> Result<incident_bundle::Projection> {
+        let key = read_text(&self.export_public_key)?;
+        incident_bundle::verify_file(
+            &self.bundle,
+            &self.bundle_sha256,
+            key.trim(),
+            self.require_observation,
+        )
+    }
+}
 
 #[derive(Subcommand)]
 pub(crate) enum Operation {
@@ -27,15 +51,23 @@ pub(crate) enum Operation {
         require_observation: bool,
     },
     /// Verify a pinned bundle and print the exporter's authenticated projection.
-    Verify {
+    Verify(BundleInput),
+    /// Recompute a bundle from the original journal and optionally re-evaluate its effects.
+    VerifySources {
+        #[command(flatten)]
+        input: BundleInput,
         #[arg(long)]
-        bundle: PathBuf,
+        journal: PathBuf,
         #[arg(long)]
-        bundle_sha256: String,
+        policy: PathBuf,
         #[arg(long)]
-        export_public_key: PathBuf,
+        checkpoint: PathBuf,
         #[arg(long)]
-        require_observation: bool,
+        checkpoint_sha256: String,
+        #[arg(long, requires = "observations")]
+        contract: Option<PathBuf>,
+        #[arg(long, requires = "contract")]
+        observations: Option<PathBuf>,
     },
 }
 
@@ -65,20 +97,42 @@ pub(crate) fn run(operation: Operation) -> Result<u8> {
             let digest = sha256_hex(format!("{bundle}\n").as_bytes());
             writeln!(io::stdout().lock(), "{digest}")?;
         }
-        Operation::Verify {
-            bundle,
-            bundle_sha256,
-            export_public_key,
-            require_observation,
+        Operation::Verify(input) => {
+            write_json(None, &input.verify()?)?;
+        }
+        Operation::VerifySources {
+            input,
+            journal,
+            policy,
+            checkpoint,
+            checkpoint_sha256,
+            contract,
+            observations,
         } => {
-            let key = read_text(&export_public_key)?;
-            let projection = incident_bundle::verify_file(
-                &bundle,
-                &bundle_sha256,
-                key.trim(),
-                require_observation,
+            let projection = input.verify()?;
+            let policy = parse_json(&read_text(&policy)?).context("invalid provenance policy")?;
+            let contract = contract
+                .map(|path| Contract::parse(&read_text(&path)?))
+                .transpose()?;
+            let observations = observations.map(|path| read_text(&path)).transpose()?;
+            let verdict = incident_bundle::verify_sources(
+                &projection,
+                &read_text(&journal)?,
+                &read_text(&checkpoint)?,
+                &checkpoint_sha256,
+                &policy,
+                contract.as_ref().zip(observations.as_deref()),
             )?;
-            write_json(None, &projection)?;
+            write_json(
+                None,
+                &serde_json::json!({
+                    "schema": "openwitness.incident-source-verification/v1",
+                    "source_verified": true,
+                    "projection": projection,
+                    "effect_verdict": verdict,
+                }),
+            )?;
+            return Ok(verdict.map_or(0, crate::verdict_exit));
         }
     }
     Ok(0)

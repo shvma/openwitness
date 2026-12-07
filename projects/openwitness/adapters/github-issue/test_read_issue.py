@@ -3,13 +3,17 @@ import http.client
 import io
 import json
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import read_issue
 
 
 RESOURCE = "Example/Tracker#12"
 ISSUE_ID = 6879012345
+REPOSITORY_ID = 1296269
+OWNER_ID = 51
+REPOSITORY = {"id": REPOSITORY_ID, "full_name": "example/tracker", "owner": {"id": OWNER_ID}}
+PINNED_RESOURCE = f"{RESOURCE}@{ISSUE_ID}:{REPOSITORY_ID}:{OWNER_ID}"
 DOCUMENT = {
     "repository_url": "https://api.github.com/repos/example/tracker",
     "number": 12,
@@ -56,6 +60,41 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(result, {"exists": True, "state": "closed", "labels": ["bug", "reviewed"]})
         self.connection.request.assert_called_once()
         self.assertEqual(self.connection.request.call_args.args, ("GET", "/repos/Example/Tracker/issues/12"))
+
+    def test_requires_pinned_owner_repository_and_issue_on_the_same_connection(self):
+        self.response.read.side_effect = [
+            json.dumps(REPOSITORY).encode(),
+            json.dumps(DOCUMENT | {"id": ISSUE_ID}).encode(),
+        ]
+        result = self.observe(PINNED_RESOURCE, token="github_pat_test")
+        self.assertEqual(result, {"exists": True, "state": "closed", "labels": ["bug", "reviewed"]})
+        headers = self.connection.request.call_args.kwargs["headers"]
+        self.connection.request.assert_has_calls([
+            call("GET", "/repos/Example/Tracker", headers=headers),
+            call("GET", "/repos/Example/Tracker/issues/12", headers=headers),
+        ])
+        self.assertEqual(self.connection.request.call_count, 2)
+        self.connect.assert_called_once()
+
+    def test_scope_mismatch_prevents_reading_issue_state(self):
+        for change in (
+            {"id": REPOSITORY_ID + 1}, {"id": str(REPOSITORY_ID)},
+            {"owner": {"id": OWNER_ID + 1}}, {"owner": {"id": str(OWNER_ID)}},
+            {"owner": None}, {"full_name": "other/tracker"},
+        ):
+            with self.subTest(change=change):
+                self.connection.request.reset_mock()
+                self.response.read.return_value = json.dumps(REPOSITORY | change).encode()
+                with self.assertRaisesRegex(read_issue.ObservationError, "differs from the pinned identity"):
+                    self.observe(PINNED_RESOURCE)
+                self.connection.request.assert_called_once()
+                self.assertEqual(self.connection.request.call_args.args[1], "/repos/Example/Tracker")
+
+    def test_incomplete_scope_pins_are_rejected_before_connection(self):
+        for resource in (f"{RESOURCE}@{ISSUE_ID}:{REPOSITORY_ID}", f"{PINNED_RESOURCE}:2"):
+            with self.subTest(resource=resource), self.assertRaises(read_issue.ObservationError):
+                self.observe(resource)
+        self.connect.assert_not_called()
 
     def test_requires_an_exact_integer_id_for_a_pinned_issue(self):
         with self.assertRaisesRegex(read_issue.ObservationError, "pinned issue ID"):

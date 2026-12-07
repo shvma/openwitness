@@ -133,11 +133,12 @@ class Case:
         args = ["--", self.peer, "--mode", self.mode]
         return args + (["--modern"] if self.protocol == MODERN else [])
 
-    def plan(self, endpoint=None):
+    def plan(self, endpoint=None, *, interface=None):
         path = self.work / "plan.json"
+        interface_arguments = [] if interface is None else ["--interface", interface]
         demo.command(
             *self.command("guard-plan", path), "--principal", PRINCIPAL,
-            "--dispatch-policy", self.policy, *self.launcher(endpoint),
+            "--dispatch-policy", self.policy, *interface_arguments, *self.launcher(endpoint),
         )
         [scope] = demo.load(path)["scopes"]
         return scope
@@ -332,6 +333,15 @@ def run(bins, output):
                      "tool": scope["tool"], "arguments_sha256": scope["arguments_sha256"]},
                      "executor event differs from the authorized call")
         result["legacy"] = "consistent_once"
+
+        approved = case("approved-interface")
+        catalog = approved.work / "tools-list.json"
+        demo.save(catalog, [{"tools": [{
+            "name": "set_label", "description": "Write test state", "inputSchema": {"type": "object"},
+        }]}])
+        approved.dispatch(approved.permit(approved.plan(interface=catalog)), verdict="consistent")
+        approved.assert_state(1, "approved")
+        result["approved-interface"] = "consistent_once"
 
         for name, mode, reason in (
             ("wrong-arguments", "ready", "dispatch authorization"),

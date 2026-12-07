@@ -5,6 +5,19 @@ This file records changes that affect OpenWitness users and operators. Versions 
 
 ## [Unreleased]
 
+### Added
+
+- Run-scoped `pre_start` observations for `unchanged` checks, collected before an MCP process or trusted OCI measurement container starts. Missing phase evidence makes the check uncheckable and prevents admission.
+- Offline dispatch planning from an approved tool catalog. Guarded execution verifies the live catalog against each signed permit.
+- Optional GitHub repository and owner ID pins for issue observations.
+- Optional Kubernetes Pod spec pins and admission across several signed scenarios for one platform image.
+- Independent verification of original incident journals and optional re-evaluation of their observed effects.
+- Optional rechecks of admission policy for watched OCI invocations.
+
+### Improved
+
+- Shared source limits for Gate catalogs, nested policies, and Kubernetes evidence.
+
 ## [0.2.1] - 2026-12-07
 
 ### Security

@@ -135,4 +135,6 @@ openwitness incident-bundle verify --bundle incident.bundle.json \
   --require-observation
 ```
 
-The verifier obtains the expected file digest and exporter key independently. The export signature authenticates the projection. Verifying the original event signatures, the contents of the observation or the effect verdict still requires the source materials. `--require-observation` checks for a signed observation record.
+The verifier obtains the expected file digest and exporter key independently. The export signature authenticates the projection. `--require-observation` checks for a signed observation record.
+
+With the original records and an independently trusted checkpoint pin and policy, use `incident-bundle verify-sources`. Supply the same bundle arguments and add `--journal`, `--policy`, `--checkpoint` and `--checkpoint-sha256`. The command checks the original signatures and recomputes the signed projection. Add both `--contract` and `--observations` to validate the observation bytes and call bindings and re-evaluate the relying party’s contract. This mode returns exit codes 0 for consistent effects, 3 for drift and 4 for uncheckable effects. Source files remain separate and may contain private data.

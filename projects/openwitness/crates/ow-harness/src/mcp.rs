@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use jsonschema::{Draft, PatternOptions, Validator};
 use ow_core::effects::parse_exact_json;
 use ow_core::interface::{canonical_tools, interface_hash, sha256_hex};
+use ow_platform::read_file_limited;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -23,6 +24,65 @@ const MAX_TOOL_SCHEMA_BYTES: usize = 64 * 1024;
 const MAX_REGEX_BYTES: usize = 512 * 1024;
 const MAX_SIDE_MESSAGES: usize = 100;
 pub const SCHEMA_VALIDATION_PROFILE: &str = "openwitness.mcp-schema/offline-v1";
+
+pub(crate) fn read_tool_catalog(
+    path: &Path,
+    protocol: Protocol,
+) -> Result<(String, BTreeMap<String, Value>)> {
+    // Account for array punctuation and a trailing newline as well as result pages.
+    let bytes = read_file_limited(path, MAX_TOOL_LIST_BYTES + MAX_PAGES + 2)?;
+    let pages = parse_exact_json(std::str::from_utf8(&bytes)?)?;
+    let array = pages
+        .as_array()
+        .context("approved tool catalog must be an array of tools/list result pages")?;
+    ensure!(!array.is_empty(), "approved tool catalog is empty");
+    ensure!(array.len() <= MAX_PAGES, "too many tools/list pages");
+    let mut budget = JsonBudget::new(MAX_TOOL_LIST_BYTES, "tools/list byte budget");
+    let mut cursors = BTreeSet::new();
+    for (index, page) in array.iter().enumerate() {
+        ensure!(
+            page.get("result").is_none(),
+            "approved tool catalog expects unwrapped tools/list result pages"
+        );
+        JsonBudget::new(MAX_JSON_BYTES, "tools/list page byte budget").account(page)?;
+        if protocol == Protocol::Stateless {
+            validate_stateless_result("tools/list", page)?;
+        }
+        let next = tool_list_cursor(page, &mut budget, &mut cursors)?;
+        ensure!(
+            next.is_some() == (index + 1 < array.len()),
+            "approved tool catalog has incomplete tools/list pagination"
+        );
+    }
+    catalog_identity(&pages)
+}
+
+fn tool_list_cursor(
+    page: &Value,
+    budget: &mut JsonBudget,
+    cursors: &mut BTreeSet<String>,
+) -> Result<Option<String>> {
+    ensure!(page["tools"].is_array(), "tools/list has no tools array");
+    budget.account(page)?;
+    let cursor = page
+        .get("nextCursor")
+        .filter(|value| !value.is_null())
+        .map(|value| value.as_str().context("invalid tools/list cursor"))
+        .transpose()?
+        .map(str::to_owned);
+    if let Some(cursor) = &cursor {
+        ensure!(!cursor.is_empty(), "empty tools/list cursor");
+        ensure!(cursors.insert(cursor.clone()), "repeated tools/list cursor");
+    }
+    Ok(cursor)
+}
+
+fn catalog_identity(pages: &Value) -> Result<(String, BTreeMap<String, Value>)> {
+    let tools = canonical_tools(pages).map_err(anyhow::Error::msg)?;
+    ensure!(tools.len() <= MAX_TOOL_DEFINITIONS, "too many MCP tools");
+    let hash = interface_hash(pages).map_err(anyhow::Error::msg)?;
+    Ok((hash, tools))
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Protocol {
@@ -318,24 +378,13 @@ impl Client {
                 .request("tools/list", params)
                 .await?
                 .into_result("tools/list")?;
-            ensure!(page["tools"].is_array(), "tools/list has no tools array");
-            budget.account(&page)?;
-            let cursor = page
-                .get("nextCursor")
-                .filter(|value| !value.is_null())
-                .map(|value| value.as_str().context("invalid tools/list cursor"))
-                .transpose()?
-                .map(str::to_owned);
+            let cursor = tool_list_cursor(&page, &mut budget, &mut cursors)?;
             pages.push(page);
             let Some(cursor) = cursor else { break };
-            ensure!(!cursor.is_empty(), "empty tools/list cursor");
-            ensure!(cursors.insert(cursor.clone()), "repeated tools/list cursor");
             params = json!({"cursor":cursor});
         }
         let pages = Value::Array(pages);
-        let hash = interface_hash(&pages).map_err(anyhow::Error::msg)?;
-        let tools = canonical_tools(&pages).map_err(anyhow::Error::msg)?;
-        ensure!(tools.len() <= MAX_TOOL_DEFINITIONS, "too many MCP tools");
+        let (hash, tools) = catalog_identity(&pages)?;
         Ok((hash, pages, tools))
     }
 

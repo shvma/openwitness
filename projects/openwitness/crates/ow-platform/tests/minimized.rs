@@ -4,7 +4,7 @@ use std::process::Command;
 
 use anyhow::Result;
 use ow_admission::{CheckStatus, Subject, TrustPolicy};
-use ow_core::effects::{Contract, Observations};
+use ow_core::effects::{Contract, Observations, Phase};
 use ow_core::interface::sha256_hex;
 use ow_platform::{Execution, Requirements, evaluate_release, minimized_evidence};
 use serde::Serialize;
@@ -79,6 +79,11 @@ fn preserves_nested_and_final_checks_without_unrelated_values() -> Result<()> {
     assert_eq!(compact["snapshots"].as_array().unwrap().len(), 2);
     assert_eq!(compact["snapshots"][0]["phase"], "before");
     assert_eq!(compact["snapshots"][1]["phase"], "final");
+    assert!(
+        serde_json::to_value(&contract)?["checks"][1]
+            .get("before_phase")
+            .is_none()
+    );
     assert_eq!(
         compact["snapshots"][1]["state"]["value"]["roles"],
         json!([null, null, {"a/b":"reviewer"}])
@@ -89,6 +94,41 @@ fn preserves_nested_and_final_checks_without_unrelated_values() -> Result<()> {
         checks
             .iter()
             .all(|check| check.status == CheckStatus::Consistent)
+    );
+    Ok(())
+}
+
+#[test]
+fn compact_evidence_preserves_the_required_pre_start_snapshot() -> Result<()> {
+    let artifact = "a".repeat(64);
+    let (mut contract, mut original, mut execution) = inputs(artifact.clone())?;
+    contract.checks[1].before_phase = Some(Phase::PreStart);
+    let mut baseline = original.snapshots[0].clone();
+    baseline.phase = Phase::PreStart;
+    original.snapshots.insert(0, baseline);
+    execution.observations_sha256 = sha256_hex(&serde_json::to_vec(&original)?);
+
+    let compact = minimized_evidence(execution.clone(), &original, &contract)?;
+    let snapshots = compact["snapshots"].as_array().unwrap();
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0]["phase"], "pre_start");
+    assert_eq!(snapshots[1]["phase"], "final");
+    assert!(!compact.to_string().contains(EXTRA));
+    let checks = evaluate_release(&compact, &contract, &requirements(), &artifact, 1)?;
+    assert!(
+        checks
+            .iter()
+            .all(|check| check.status == CheckStatus::Consistent)
+    );
+
+    original.snapshots.remove(0);
+    execution.observations_sha256 = sha256_hex(&serde_json::to_vec(&original)?);
+    let compact = minimized_evidence(execution, &original, &contract)?;
+    let checks = evaluate_release(&compact, &contract, &requirements(), &artifact, 1)?;
+    assert!(
+        checks
+            .iter()
+            .any(|check| check.id == "unchanged" && check.status == CheckStatus::Uncheckable)
     );
     Ok(())
 }

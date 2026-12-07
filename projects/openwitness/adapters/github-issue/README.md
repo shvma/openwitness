@@ -14,14 +14,16 @@
 
 Формат `OWNER/REPO#NUMBER` остаётся доступен и сверяет только репозиторий и номер. С суффиксом `@ISSUE_ID` адаптер дополнительно сверяет числовой `id` в том же ответе. Отсутствующий, некорректный или другой ID делает наблюдение недоступным. Если issue перенесли или переименовали репозиторий, подтвердите адрес и ID перед обновлением сценария и контракта. Проверка относится к issue, возвращённому GitHub.
 
-Для закрытого репозитория передайте через окружение `GITHUB_TOKEN` с доступом только к выбранному репозиторию и правом **Issues: read**. Для публичного issue можно читать анонимно. Адаптер выполняет один HTTPS GET на `api.github.com` с фиксированной версией REST API. Перенаправление, HTTP-ошибка и неполный ответ завершают процесс с ненулевым кодом и пустым stdout. В частности, `404` означает, что наблюдение недоступно, поскольку GitHub использует этот код и при отсутствии доступа к закрытому ресурсу. [Get an issue](https://docs.github.com/en/rest/issues/issues#get-an-issue) · [Версии API](https://docs.github.com/en/rest/about-the-rest-api/api-versions) · [Значение ответа 404](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api#404-not-found-for-an-existing-resource)
+Для закрепления границы среды используйте `OWNER/REPO#NUMBER@ISSUE_ID:REPOSITORY_ID:OWNER_ID` из текущих исходников. Возьмите `id` и `owner.id` из доверенного ответа о репозитории. Адаптер проверяет эти идентификаторы до чтения issue. Полная строка ресурса входит в требования сценария и контракта. Она привязывает наблюдение к репозиторию и его владельцу. Учётную запись наблюдателя и её полномочия закрепляет оператор интеграции. [Get a repository](https://docs.github.com/en/rest/repos/repos#get-a-repository)
+
+Для закрытого репозитория передайте через окружение `GITHUB_TOKEN` с доступом только к выбранному репозиторию и правом **Issues: read**. Для проверки владельца и репозитория токену также нужен **Metadata: read**. Публичный issue можно читать анонимно. Адаптер выполняет HTTPS GET на `api.github.com` с фиксированной версией REST API. Перенаправление, HTTP-ошибка и неполный ответ завершают процесс с ненулевым кодом и пустым stdout. В частности, `404` означает, что наблюдение недоступно, поскольку GitHub использует этот код и при отсутствии доступа к закрытому ресурсу. [Get an issue](https://docs.github.com/en/rest/issues/issues#get-an-issue) · [Версии API](https://docs.github.com/en/rest/about-the-rest-api/api-versions) · [Значение ответа 404](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api#404-not-found-for-an-existing-resource)
 
 ## Подключение к сценарию
 
 В шаге сценария добавьте запись в `observe`.
 
 ```json
-{"observer":"github-reader","resource":"your-org/test-repo#12@6879012345"}
+{"observer":"github-reader","resource":"your-org/test-repo#12@6879012345:1296269:51"}
 ```
 
 В контракте используйте те же `observer` и `resource`. Например, `equal` по `/state` проверяет статус, а `unchanged` по `/labels` сравнивает набор меток до и после вызова.
@@ -45,7 +47,7 @@
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s adapters/github-issue -v
 ```
 
-Для сквозной проверки соберите харнесс и верификатор. Фикстура MCP работает по stdio, а транспорт GitHub заменяется внутри процесса адаптера и запрещает создание сокетов. Ответ `200` с ожидаемым ID даёт `consistent` и код `0`. `404`, оборванный ответ и другой ID дают `uncheckable` и код `4`.
+Для сквозной проверки соберите харнесс и верификатор. Фикстура MCP работает по stdio, а транспорт GitHub заменяется внутри процесса адаптера и запрещает создание сокетов. Ответы с ожидаемыми ID дают `consistent` и код `0`. `404`, оборванный ответ и несовпадение ID владельца, репозитория или issue дают `uncheckable` и код `4`.
 
 ```sh
 cargo build --locked -p ow-harness -p ow-platform

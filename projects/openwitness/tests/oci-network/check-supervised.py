@@ -295,9 +295,15 @@ def supervised_cases(docker, pilot, args, inputs, images, session, control, outp
     def run(name, interval, reason, exit_code):
         case_output = output / name
         runtime = None
+        trust_path = output / f"{name}-policy.json"
+        arguments = common
+        if reason == "admission_rejected":
+            fixture.save(trust_path, fixture.load(inputs["trust"]))
+            arguments = tuple(trust_path if arg == inputs["trust"] else arg for arg in common)
+            arguments += ("--watch-admission",)
         try:
             with supervised_server(
-                pilot, (*common, "--token-file", inputs["token_path"], "--watch-interval-ms", interval),
+                pilot, (*arguments, "--token-file", inputs["token_path"], "--watch-interval-ms", interval),
                 case_output, output / f"{name}.log",
             ) as (process, port):
                 started = fixture.docker_time(docker)
@@ -327,6 +333,12 @@ def supervised_cases(docker, pilot, args, inputs, images, session, control, outp
                     trigger = restart_owned_service(docker, runtime)
                 elif reason == "supervisor_shutdown":
                     process.terminate()
+                elif reason == "admission_rejected":
+                    revoked = fixture.load(trust_path)
+                    revoked["revoked_subjects"] = [images["workload"].digest.split(":", 1)[1]]
+                    staged = trust_path.with_suffix(".tmp")
+                    fixture.save(staged, revoked)
+                    staged.replace(trust_path)
                 allowed_reasons = ("service_restarted", "service_unavailable") if reason == "service_restarted" else reason
                 report = stopped_report(process, path, runtime, healthy, allowed_reasons, exit_code)
                 verify_removal(docker, runtime, trigger_time, control)
@@ -349,6 +361,7 @@ def supervised_cases(docker, pilot, args, inputs, images, session, control, outp
     run("kernel-rule-change", 500, "rules_changed", 5)
     run("trusted-service-restart", 4000, "service_restarted", 5)
     run("supervisor-sigterm", 500, "supervisor_shutdown", 130)
+    run("revoked-admission", 500, "admission_rejected", 5)
     for name, abrupt in (("direct-launch-workload-exit", False), ("direct-launch-workload-failure", True)):
         cases[name] = direct_exit_case(docker, pilot, common, images, session, control, output, name, abrupt=abrupt)
     return cases
