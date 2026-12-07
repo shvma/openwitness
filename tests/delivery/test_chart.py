@@ -71,6 +71,11 @@ class HelmBoundaryTests(unittest.TestCase):
         for kind in ("NetworkPolicy", "Service"):
             self.assertEqual(enabled[kind], baseline[kind])
 
+    def test_metrics_remain_disabled_without_the_new_values_block(self):
+        objects = self.documents(self.render("--set", "metrics=null"))
+        gate, = objects["Deployment"]["spec"]["template"]["spec"]["containers"]
+        self.assertNotIn("--metrics", gate["args"])
+
     def test_replica_distribution_and_eviction_use_the_deployment_selector(self):
         objects = self.documents(self.render("--set", "replicaCount=3"))
         deployment = objects["Deployment"]["spec"]

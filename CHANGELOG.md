@@ -5,15 +5,24 @@ This file records changes that affect OpenWitness users and operators. Versions 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07
+
+This pilot release extends Kubernetes admission to Pod specs and suites of signed scenarios, adds a local Rust MCP connector, and makes the Gate easier to observe under load. The source workspace now lives at the repository root.
+
 ### Fixed
 
 - Reclaim expired attribution tickets and free active capacity after completion. Apply one deadline to the full exchange with the attribution stand.
 - Reserve separate Gate request and byte budgets for direct admission and Kubernetes reviews.
+- Include third-party license files in the Gate image build context.
+- Keep metrics disabled when Helm reuses values from a chart without a metrics section.
+
+### Dependencies
+
+- Replace the yanked `pin-project-lite` 0.2.17 with 0.2.19.
 
 ### Added
 
 - Optional Prometheus metrics for Gate decisions, overload, latency and readiness. Required CI exercises both admission routes under bounded load.
-
 - Run-scoped `pre_start` observations for `unchanged` checks, collected before an MCP process or trusted OCI measurement container starts. Missing phase evidence makes the check uncheckable and prevents admission.
 - Offline dispatch planning from an approved tool catalog. Guarded execution verifies the live catalog against each signed permit.
 - Optional GitHub repository and owner ID pins for issue observations.
@@ -27,6 +36,12 @@ This file records changes that affect OpenWitness users and operators. Versions 
 
 - Shared source limits for Gate catalogs, nested policies, and Kubernetes evidence.
 - The standalone repository and public source archive now place the Cargo workspace at the root.
+
+### Upgrade notes
+
+- Switch to the repository root when building this tag.
+- Install the 0.3.0 verifier before publishing contracts that require `pre_start` evidence. Follow the [catalog rollout and rollback guide](https://github.com/shvma/openwitness/blob/openwitness-v0.3.0/docs/delivery.md#выкатить-новый-формат-свидетельств).
+- The Streamable HTTP connector and Calico checks cover local test deployments. Qualify external identity, transport and the observation source in your own environment.
 
 ## [0.2.1] - 2026-12-07
 
