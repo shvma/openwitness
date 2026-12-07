@@ -5,7 +5,14 @@ This file records changes that affect OpenWitness users and operators. Versions 
 
 ## [Unreleased]
 
+### Fixed
+
+- Reclaim expired attribution tickets and free active capacity after completion. Apply one deadline to the full exchange with the attribution stand.
+- Reserve separate Gate request and byte budgets for direct admission and Kubernetes reviews.
+
 ### Added
+
+- Optional Prometheus metrics for Gate decisions, overload, latency and readiness. Required CI exercises both admission routes under bounded load.
 
 - Run-scoped `pre_start` observations for `unchanged` checks, collected before an MCP process or trusted OCI measurement container starts. Missing phase evidence makes the check uncheckable and prevents admission.
 - Offline dispatch planning from an approved tool catalog. Guarded execution verifies the live catalog against each signed permit.

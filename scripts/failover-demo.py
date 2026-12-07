@@ -4,6 +4,7 @@
 from contextlib import contextmanager
 from hashlib import sha256
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
@@ -11,9 +12,11 @@ from pathlib import Path
 import re
 import secrets as random
 import selectors
+import socket
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 from urllib.parse import urlsplit
 
@@ -241,14 +244,86 @@ def check_connector_request(endpoint, token, method, parameters, expected):
         connection.close()
 
 
+@contextmanager
+def lose_one_mcp_response(upstream):
+    target = urlsplit(upstream)
+    dropped = False
+
+    class Relay(BaseHTTPRequestHandler):
+        def do_POST(self):
+            nonlocal dropped
+            size = int(self.headers.get("Content-Length", "0"))
+            if self.path != "/mcp" or not 0 < size <= 8192:
+                self.send_error(400)
+                return
+            headers = {name: self.headers[name] for name in (
+                "Authorization", "Content-Type", "MCP-Protocol-Version", "Mcp-Method", "Mcp-Name",
+            ) if name in self.headers}
+            connection = HTTPConnection(target.hostname, target.port, timeout=5)
+            try:
+                connection.request("POST", target.path, self.rfile.read(size), headers)
+                with connection.getresponse() as response:
+                    status, payload = response.status, response.read(8192)
+            finally:
+                connection.close()
+            if not dropped and headers.get("Mcp-Method") == "tools/call" and status == 200:
+                dropped = True
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Relay) as relay:
+        worker = Thread(target=relay.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{relay.server_port}/mcp"
+            demo.require(dropped, "MCP response-loss fixture did not drop a completed reply")
+        finally:
+            relay.shutdown()
+            worker.join(timeout=5)
+
+
+def prove_ticket_turnover(db, gateway, endpoint, token, artifact_sha256):
+    window = "connector-ticket-turnover"
+    db.command("history-open", "--window-id", window, "--run-id", window,
+               "--artifact-sha256", artifact_sha256)
+    count = 72
+    intents = [sha256(f"{window}:{index}".encode()).hexdigest() for index in range(count)]
+    for intent in intents:
+        grant = history.dispatch_peer.stand_request(gateway["address"], gateway["controller_token"], {
+            "kind": "arm", "epoch": gateway["epoch"], "intent_sha256": intent,
+            "mutation": dispatch.MUTATION, "expires_at": int(time.time()) + 15,
+        })
+        demo.require(grant["status"] == "armed", "completed fixture writes exhausted live ticket slots")
+        meta = {"io.modelcontextprotocol/protocolVersion": dispatch.MODERN}
+        meta["openwitness.io/stand-attribution"] = {"address": gateway["address"], "ticket": grant["ticket"]}
+        payload = {"name": "set_label", "arguments": dispatch.MUTATION, "_meta": meta}
+        response = json.loads(check_connector_request(endpoint, token, "tools/call", payload, 200))["result"]
+        demo.require(response["structuredContent"] == {"status": "written"}, "fixture write was rejected")
+    report = db.command("history-close", "--window-id", window)
+    history.expect_contiguous(report)
+    demo.require([row["intent_sha256"] for row in report["events"]] == intents,
+                 "ticket turnover did not produce the expected independent revisions")
+    return count
+
+
 def prove_mcp_connector(db, gateway, prepare, source, secrets):
     token = random.token_hex(32)
     secrets.add(token)
     environment = {dispatch.CONNECTOR_TOKEN_ENV: token, "OW_MCP_CONNECTOR_UPSTREAM": gateway["address"]}
     connector_digest = sha256(db.executable.read_bytes()).hexdigest()
-    with ready_process(db.executable, "serve-mcp-connector", environment, secrets) as ready:
+    with (ready_process(db.executable, "serve-mcp-connector", environment, secrets) as ready,
+          lose_one_mcp_response(ready["endpoint"]) as relay):
         endpoint = ready["endpoint"]
-        connector = {"endpoint": endpoint, "token": token}
+        connector = {"endpoint": relay, "token": token}
         operation = ("fixture-tenant", "streamable-mcp-label", source)
         run = prepare(db, gateway, "mcp-http-confirmed", operation, connector=connector)
         adapter_digest = sha256(run.case.cli.read_bytes()).hexdigest()
@@ -266,12 +341,15 @@ def prove_mcp_connector(db, gateway, prepare, source, secrets):
         refused = json.loads(check_connector_request(endpoint, token, "tools/call", parameters, 200))["result"]
         demo.require(refused["isError"] and refused["structuredContent"] == {"status": "rejected"},
                      "an MCP call without an armed ticket crossed the write boundary")
-        run.case.dispatch(run.permit)
-        applied = history.idempotency_report(run, "succeeded", "applied")
+        run.case.dispatch(run.permit, expected_error="MCP server closed its stdout")
+        applied = history.idempotency_report(run, "unknown", "applied")
         window = history.assert_one_record(run, applied)
         run.decision("mcp-http-observed", "allow", history=window,
                      checks={name: "consistent" for name in history.CHECKS})
         run.decision("mcp-http-missing-observation", "review")
+        discovered = json.loads(check_connector_request(endpoint, token, "server/discover", {}, 200))
+        demo.require(dispatch.MODERN in discovered["result"]["supportedVersions"],
+                     "connector discovery did not recover after the lost reply")
 
         retry = prepare(db, gateway, "mcp-http-retry", operation, connector=connector)
         retry.open()
@@ -291,11 +369,13 @@ def prove_mcp_connector(db, gateway, prepare, source, secrets):
         drift.case.dispatch(drift.permit)
         drift.decision("mcp-http-observed-drift", "deny", history=drift.close(),
                        checks={"history-acl": "drift"})
+        turnover = prove_ticket_turnover(db, gateway, endpoint, token, adapter_digest)
     demo.require(sha256(db.executable.read_bytes()).hexdigest() == connector_digest,
                  "the connector executable changed during the pilot")
     return {"protocol": dispatch.MODERN, "observer": "separate-postgresql-role",
             "connector_sha256": connector_digest, "adapter_sha256": adapter_digest,
-            "unsigned_calls": "rejected", "repeat": "original-receipt-no-write"}
+            "unsigned_calls": "rejected", "transport_outcome_after_loss": "unknown",
+            "repeat": "original-receipt-no-write", "ticket_turnover_writes": turnover}
 
 
 def run(bin_dir, output, cluster):

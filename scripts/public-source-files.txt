@@ -79,6 +79,7 @@ crates/ow-platform/src/dispatch.rs
 crates/ow-platform/src/dispatch_cli.rs
 crates/ow-platform/src/files.rs
 crates/ow-platform/src/gate.rs
+crates/ow-platform/src/gate/metrics.rs
 crates/ow-platform/src/history.rs
 crates/ow-platform/src/history_cli.rs
 crates/ow-platform/src/incident_bundle.rs

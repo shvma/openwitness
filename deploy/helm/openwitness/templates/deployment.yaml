@@ -53,6 +53,9 @@ spec:
             - --listen
             - 0.0.0.0:8089
             - --allow-non-loopback
+            {{- if .Values.metrics.enabled }}
+            - --metrics
+            {{- end }}
           ports:
             - name: http
               containerPort: 8089

@@ -47,6 +47,7 @@ class HelmBoundaryTests(unittest.TestCase):
         gate, = pod["containers"]
         self.assertEqual(gate["image"], IMAGE)
         self.assertIn("--allow-non-loopback", gate["args"])
+        self.assertNotIn("--metrics", gate["args"])
         self.assertIn(CATALOG_SHA256, gate["args"])
         self.assertFalse(gate["securityContext"]["allowPrivilegeEscalation"])
         self.assertTrue(gate["securityContext"]["readOnlyRootFilesystem"])
@@ -61,6 +62,14 @@ class HelmBoundaryTests(unittest.TestCase):
         self.assertEqual(network["policyTypes"], ["Ingress", "Egress"])
         self.assertEqual(network["ingress"], [])
         self.assertEqual(network["egress"], [])
+
+    def test_metrics_opt_in_keeps_the_existing_network_boundary(self):
+        enabled = self.documents(self.render("--set", "metrics.enabled=true"))
+        baseline = self.documents(self.render())
+        gate, = enabled["Deployment"]["spec"]["template"]["spec"]["containers"]
+        self.assertIn("--metrics", gate["args"])
+        for kind in ("NetworkPolicy", "Service"):
+            self.assertEqual(enabled[kind], baseline[kind])
 
     def test_replica_distribution_and_eviction_use_the_deployment_selector(self):
         objects = self.documents(self.render("--set", "replicaCount=3"))
