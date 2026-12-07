@@ -227,41 +227,53 @@ pub fn serve() -> Result<()> {
                 source_id: &service.source_id,
             },
         )?;
-        let mut connections = JoinSet::new();
-        loop {
-            tokio::select! {
-                _ = connections.join_next(), if !connections.is_empty() => {},
-                stream = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                    let (stream, _) = match stream {
-                        Ok(stream) => stream,
-                        Err(error) if matches!(
-                            error.kind(),
-                            io::ErrorKind::ConnectionAborted
-                                | io::ErrorKind::ConnectionReset
-                                | io::ErrorKind::Interrupted
-                        ) => continue,
-                        Err(error) => return Err(error.into()),
-                    };
-                    let service = service.clone();
-                    connections.spawn(async move {
-                        let handler = service_fn(|request: Request<hyper::body::Incoming>| {
-                            let service = service.clone();
-                            async move {
-                                Ok::<_, Infallible>(service.handle(request.map(Body::new)).await)
-                            }
-                        });
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .timer(TokioTimer::new())
-                            .header_read_timeout(HEADER_TIMEOUT)
-                            .keep_alive(false)
-                            .max_buf_size(MAX_WIRE_BYTES)
-                            .serve_connection(TokioIo::new(stream), handler)
-                            .await;
+        serve_connections(listener, move |request| {
+            let service = service.clone();
+            async move { service.handle(request).await }
+        })
+        .await
+    })
+}
+
+pub(crate) async fn serve_connections<F>(
+    listener: TcpListener,
+    handle: impl Fn(Request<Body>) -> F + Clone + Send + Sync + 'static,
+) -> Result<()>
+where
+    F: Future<Output = Response<Body>> + Send + 'static,
+{
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = connections.join_next(), if !connections.is_empty() => {},
+            stream = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
+                let (stream, _) = match stream {
+                    Ok(stream) => stream,
+                    Err(error) if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::Interrupted
+                    ) => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                let handle = handle.clone();
+                connections.spawn(async move {
+                    let handler = service_fn(|request: Request<hyper::body::Incoming>| {
+                        let response = handle(request.map(Body::new));
+                        async move { Ok::<_, Infallible>(response.await) }
                     });
-                }
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(HEADER_TIMEOUT)
+                        .keep_alive(false)
+                        .max_buf_size(MAX_WIRE_BYTES)
+                        .serve_connection(TokioIo::new(stream), handler)
+                        .await;
+                });
             }
         }
-    })
+    }
 }
 
 impl Service {
@@ -331,7 +343,7 @@ impl Service {
     }
 }
 
-fn status(code: StatusCode) -> Response<Body> {
+pub(crate) fn status(code: StatusCode) -> Response<Body> {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = code;
     if code == StatusCode::UNAUTHORIZED {
@@ -342,20 +354,20 @@ fn status(code: StatusCode) -> Response<Body> {
     response
 }
 
-fn json_headers(headers: &HeaderMap) -> bool {
+pub(crate) fn json_headers(headers: &HeaderMap) -> bool {
     !headers.contains_key(header::CONTENT_ENCODING)
         && exact_header(headers, header::CONTENT_TYPE, b"application/json")
 }
 
-fn exact_header(headers: &HeaderMap, name: header::HeaderName, expected: &[u8]) -> bool {
+pub(crate) fn exact_header(headers: &HeaderMap, name: header::HeaderName, expected: &[u8]) -> bool {
     let mut values = headers.get_all(name).iter();
     values.next().is_some_and(|value| {
         values.next().is_none() && bool::from(value.as_bytes().ct_eq(expected))
     })
 }
 
-fn bearer(token: &str) -> Result<HeaderValue> {
-    ensure!(valid_digest(token), "invalid recipient bearer token");
+pub(crate) fn bearer(token: &str) -> Result<HeaderValue> {
+    ensure!(valid_digest(token), "invalid loopback bearer token");
     let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
     value.set_sensitive(true);
     Ok(value)
@@ -370,7 +382,7 @@ fn address(value: &str) -> Result<SocketAddrV4> {
     Ok(address)
 }
 
-fn runtime() -> Result<Runtime> {
+pub(crate) fn runtime() -> Result<Runtime> {
     Ok(Builder::new_current_thread().enable_all().build()?)
 }
 

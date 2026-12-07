@@ -4,7 +4,7 @@
 
 ## Установка с GitHub Releases
 
-Для установки из [выпуска 0.2.1](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.2.1) используйте команды ниже. Для другой опубликованной версии поменяйте `version`. Для [локальных MCP-стендов](../README.md#первый-сквозной-прогон), включая переключение PostgreSQL, соберите `ow-stand` и `ow-fixture` из тега `openwitness-v0.2.1`.
+Для установки из [выпуска 0.2.1](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.2.1) используйте команды ниже. Для другой опубликованной версии поменяйте `version`. Для [локальных MCP-стендов](../README.md#quickstart), включая переключение PostgreSQL, соберите `ow-stand` и `ow-fixture` из тега `openwitness-v0.2.1`.
 
 ```bash
 repo=shvma/openwitness
@@ -89,7 +89,7 @@ python3 scripts/install.py --version 0.2.1 \
 
 ## Выпуск для сопровождающих
 
-1. Подготовьте отдельный публичный репозиторий с проверенным экспортом OpenWitness. Workflow рассчитан на путь `projects/openwitness` и корневой файл `.github/workflows/openwitness-release.yml`.
+1. Подготовьте отдельный публичный репозиторий с проверенным экспортом OpenWitness. Рабочая область Cargo находится в корне рядом с `.github/workflows/openwitness-release.yml`.
 2. Включите неизменяемые релизы и приватные отчёты об уязвимостях. Создайте окружение `openwitness-public-release` с подтверждением сопровождающего и ограничением на точный тег выпуска. Установите `OPENWITNESS_PUBLIC_RELEASE=true` на время сборки кандидата и верните `false` после завершения релизного workflow.
 3. На проверенном коммите создайте тег `openwitness-vMAJOR.MINOR.PATCH`. Версия должна совпасть с Cargo workspace, SDK и Helm chart. Workflow проверяет и собирает четыре нативных архива, wheel, chart и OCI-образ сервиса допуска для `linux/amd64` и `linux/arm64`.
 4. После появления черновика проверьте список вложений и доступ к OCI-пакету по digest из `openwitness-gate-image.txt`. При первом выпуске настройте публичную видимость пакета GHCR. Опубликуйте черновик после проверки загрузки пакета без учётных данных. [Настройка неизменяемых релизов](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository/enabling-immutable-releases) · [Container registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)

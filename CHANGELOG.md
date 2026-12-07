@@ -13,10 +13,13 @@ This file records changes that affect OpenWitness users and operators. Versions 
 - Optional Kubernetes Pod spec pins and admission across several signed scenarios for one platform image.
 - Independent verification of original incident journals and optional re-evaluation of their observed effects.
 - Optional rechecks of admission policy for watched OCI invocations.
+- Local Rust MCP Streamable HTTP connector with guarded writes and independent PostgreSQL observation.
+- Gate ingress and egress acceptance checks for a Kubernetes cluster running Calico.
 
 ### Improved
 
 - Shared source limits for Gate catalogs, nested policies, and Kubernetes evidence.
+- The standalone repository and public source archive now place the Cargo workspace at the root.
 
 ## [0.2.1] - 2026-12-07
 

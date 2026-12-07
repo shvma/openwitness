@@ -2,6 +2,7 @@
 
 pub mod attribution;
 pub mod history;
+pub mod mcp_connector;
 pub mod recipient;
 
 use anyhow::{Context, Result, ensure};

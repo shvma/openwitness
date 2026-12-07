@@ -2,14 +2,6 @@ name: OpenWitness
 
 on:
   push:
-    paths:
-      - 'projects/openwitness/**'
-      - 'README.md'
-      - 'CONTRIBUTING.md'
-      - 'SECURITY.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/workflows/openwitness.yml'
-      - '.github/workflows/openwitness-release.yml'
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -24,9 +16,6 @@ jobs:
     if: github.event_name != 'schedule'
     needs: dependency-advisories
     runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: projects/openwitness
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,7 +63,7 @@ jobs:
             https://get.helm.sh/helm-v4.3.2-linux-amd64.tar.gz --output ow-helm.tar.gz
           printf '%s  %s\n' d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983 ow-helm.tar.gz | sha256sum --check --
           tar -xzf ow-helm.tar.gz linux-amd64/helm
-          cd "$GITHUB_WORKSPACE/projects/openwitness"
+          cd "$GITHUB_WORKSPACE"
           "${RUNNER_TEMP}/linux-amd64/helm" lint --strict deploy/helm/openwitness \
             --set-string "image.reference=ghcr.io/example/openwitness-gate@sha256:$(printf '%064d' 1)" \
             --set-string catalog.configMapName=openwitness-catalog-fixture \
@@ -119,7 +108,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Check the locked Rust dependencies
-        run: /usr/bin/python3.12 -B projects/openwitness/scripts/check-lockfile.py --output "$RUNNER_TEMP/ow-osv.json"
+        run: /usr/bin/python3.12 -B scripts/check-lockfile.py --output "$RUNNER_TEMP/ow-osv.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

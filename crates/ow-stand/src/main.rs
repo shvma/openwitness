@@ -10,6 +10,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let unavailable = match args.as_slice() {
         [command] if command == "serve-attribution" => return ow_stand::attribution::serve(),
+        [command] if command == "serve-mcp-connector" => return ow_stand::mcp_connector::serve(),
         [command] if command == "serve-recipient" => return ow_stand::recipient::serve(),
         [command, ..]
             if matches!(command.as_str(), "serve-history" | "serve-history-http")
@@ -20,7 +21,7 @@ fn main() -> Result<()> {
         [command] if command == "serve" => false,
         [command, flag] if command == "serve" && flag == "--observer-unavailable" => true,
         _ => bail!(
-            "usage: ow-stand serve [--observer-unavailable] | serve-attribution | serve-history | serve-recipient | serve-history-http | history-init | history-upgrade | history-open | history-close | history-read"
+            "usage: ow-stand serve [--observer-unavailable] | serve-attribution | serve-history | serve-mcp-connector | serve-recipient | serve-history-http | history-init | history-upgrade | history-open | history-close | history-read"
         ),
     };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))

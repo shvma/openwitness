@@ -22,6 +22,7 @@ MODERN = "2026-07-28"
 LEGACY = "2025-11-25"
 MUTATION = {"id": "fixture", "label": "approved"}
 STAND_ROLES = ("controller", "writer", "reader")
+CONNECTOR_TOKEN_ENV = "OW_MCP_CONNECTOR_TOKEN"
 
 
 @contextmanager
@@ -56,20 +57,22 @@ def attribution_stand(executable):
         yield json.loads(line)
 
 
-def fixture_command(arguments, readiness=None, *, role=None, credentials=None, expected_error=None):
-    environment = None
+def fixture_command(arguments, readiness=None, *, role=None, credentials=None, expected_error=None,
+                    connector_token=None):
+    environment = {} if connector_token else None
+    secrets = [connector_token] if connector_token else []
     if readiness is not None:
         token = readiness[f"{credentials or role}_token"]
         environment = {f"OW_STAND_{role.upper()}_TOKEN": token}
+        secrets.extend(readiness[f"{item}_token"] for item in STAND_ROLES)
+    if connector_token:
+        environment[CONNECTOR_TOKEN_ENV] = connector_token
     result = subprocess.run(
         [str(arg) for arg in arguments], env=environment,
         text=True, capture_output=True, timeout=30,
     )
-    if readiness is not None:
-        for secret_role in STAND_ROLES:
-            secret = readiness[f"{secret_role}_token"]
-            demo.require(secret not in result.stdout and secret not in result.stderr,
-                         "an attribution fixture command exposed a stand credential")
+    demo.require(not any(secret in result.stdout or secret in result.stderr for secret in secrets),
+                 "a fixture command exposed a credential")
     expected_exit = 0 if expected_error is None else 1
     demo.require(result.returncode == expected_exit and (expected_error is None or expected_error in result.stderr),
                  f"{arguments[0]} returned {result.returncode}, expected {expected_exit}\n{result.stderr}")
@@ -89,14 +92,15 @@ def create_policy(cli, scratch, output):
 
 class Case:
     def __init__(self, bins, work, name, policy, key, *, protocol=LEGACY, mode="ready", attribution=None,
-                 business_operation=None):
+                 business_operation=None, connector=None):
         self.cli = bins / "openwitness"
         self.harness = bins / "ow-harness"
         self.work = work
         self.name = name
         self.policy = policy
         self.key = key
-        self.protocol = protocol
+        self.connector = connector
+        self.protocol = MODERN if connector else protocol
         self.mode = mode
         self.attribution = attribution
         self.business_operation = business_operation
@@ -111,6 +115,8 @@ class Case:
             self.harness, operation, "--scenario", self.scenario, "--output", output,
             "--run-id", self.name, "--mcp-protocol", self.protocol,
         ]
+        if self.connector:
+            argv += ["--env", CONNECTOR_TOKEN_ENV]
         if self.attribution is None:
             return argv + ["--observer", f"fixture-reader={self.peer}"]
         if operation == "run":
@@ -128,6 +134,9 @@ class Case:
         ]
 
     def launcher(self, endpoint=None):
+        if self.connector:
+            return ["--", self.cli, "mcp-http", "--endpoint", self.connector["endpoint"],
+                    "--bearer-token-env", CONNECTOR_TOKEN_ENV]
         if endpoint:
             return ["--", self.cli, "mcp-http", "--endpoint", endpoint]
         args = ["--", self.peer, "--mode", self.mode]
@@ -136,10 +145,14 @@ class Case:
     def plan(self, endpoint=None, *, interface=None):
         path = self.work / "plan.json"
         interface_arguments = [] if interface is None else ["--interface", interface]
-        demo.command(
+        command = (
             *self.command("guard-plan", path), "--principal", PRINCIPAL,
             "--dispatch-policy", self.policy, *interface_arguments, *self.launcher(endpoint),
         )
+        if self.connector:
+            fixture_command(command, connector_token=self.connector["token"])
+        else:
+            demo.command(*command)
         [scope] = demo.load(path)["scopes"]
         return scope
 
@@ -166,7 +179,8 @@ class Case:
         if observations.exists():
             observations = self.work / "retry-observations.json"
         command = [*self.command("run", observations), "--dispatch", config, *self.launcher(endpoint)]
-        fixture_command(command, self.attribution, role="controller", expected_error=expected_error)
+        fixture_command(command, self.attribution, role="controller", expected_error=expected_error,
+                        connector_token=self.connector["token"] if self.connector else None)
         if expected_error is not None:
             demo.require(not observations.exists(), f"{self.name}: failed dispatch published observations")
         if verdict is not None:
