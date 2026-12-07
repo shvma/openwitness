@@ -153,7 +153,11 @@ def create_probe(kube, name, container, *, labels=None, node=None):
 
 def pod_outcome(kube, name):
     run(*kube, "wait", "--for=jsonpath={.status.phase}=Succeeded", f"pod/{name}", "--timeout=45s")
-    markers = run(*kube, "logs", name).strip().splitlines()
+    return probe_outcome(run(*kube, "logs", name))
+
+
+def probe_outcome(logs):
+    markers = logs.strip().splitlines()
     return markers[-1] if markers else ""
 
 
@@ -198,7 +202,7 @@ def check_network(kube, other_kube, image, service_ip, gate_pod, gate_node, prob
                      if entry["name"] == probe and "terminated" in entry.get("state", {})]
         if terminals:
             require(terminals[0]["exitCode"] == 0, "Gate egress probe failed")
-            outcomes["gate_egress"] = run(*kube, "logs", gate_pod, "-c", probe).strip()
+            outcomes["gate_egress"] = probe_outcome(run(*kube, "logs", gate_pod, "-c", probe))
             break
         time.sleep(0.5)
     require(outcomes == {"allowed": "reachable", "wrong_label": "unreachable",
