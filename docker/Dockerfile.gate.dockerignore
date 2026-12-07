@@ -7,3 +7,5 @@
 !scripts/
 !scripts/install.py
 !scripts/release.py
+!scripts/licenses/
+!scripts/licenses/**

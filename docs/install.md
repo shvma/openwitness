@@ -4,11 +4,11 @@
 
 ## Установка с GitHub Releases
 
-Для установки из [выпуска 0.2.1](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.2.1) используйте команды ниже. Для другой опубликованной версии поменяйте `version`. Для [локальных MCP-стендов](../README.md#quickstart), включая переключение PostgreSQL, соберите `ow-stand` и `ow-fixture` из тега `openwitness-v0.2.1`.
+Для установки из [выпуска 0.3.0](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.3.0) используйте команды ниже. Для другой опубликованной версии поменяйте `version`. Для [локальных MCP-стендов](../README.md#quickstart), включая переключение PostgreSQL, соберите `ow-stand` и `ow-fixture` из тега `openwitness-v0.3.0`.
 
 ```bash
 repo=shvma/openwitness
-version=0.2.1
+version=0.3.0
 tag="openwitness-v$version"
 work="$(mktemp -d)"
 
@@ -79,8 +79,8 @@ gh attestation verify "oci://$image_ref" --repo "$repo" \
 Если архив и установщик уже получены в доверенной среде, сохраните SHA-256 архива из проверенного источника и передайте его явно.
 
 ```bash
-python3 scripts/install.py --version 0.2.1 \
-  --archive /path/openwitness-v0.2.1-aarch64-apple-darwin.tar.gz \
+python3 scripts/install.py --version 0.3.0 \
+  --archive /path/openwitness-v0.3.0-aarch64-apple-darwin.tar.gz \
   --sha256 "$approved_archive_sha256" \
   --prefix "$HOME/.local"
 ```

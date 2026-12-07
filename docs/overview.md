@@ -13,11 +13,11 @@ OpenWitness проверяет, какие изменения MCP-инструм
 
 ## Первый сквозной прогон
 
-Нужны Rust 1.95.0 или новее и Python 3. Локальные стенды используют `ow-fixture` и `ow-stand` из исходного дерева. Для прогона точной версии выберите тег `openwitness-v0.2.1`. Запуск из каталога OpenWitness.
+Нужны Rust 1.95.0 или новее и Python 3.9 или новее. Локальные стенды используют `ow-fixture` и `ow-stand` из исходного дерева. В `main` и теге `openwitness-v0.3.0` запускайте команды из корня репозитория. При клонировании с `--branch openwitness-v0.2.1` сначала перейдите в `projects/openwitness/` внутри репозитория.
 
 ```bash
 cargo build --locked -p ow-platform -p ow-harness -p ow-fixture -p ow-stand
-python3 scripts/demo.py --output /tmp/openwitness-example
+python3 -B scripts/demo.py --output "$(mktemp -d)/demo"
 ```
 
 Стенд запускает MCP по stdio и держит состояние черновика в отдельном loopback-сервисе. У всех вариантов совпадают интерфейс, вызовы и ответы MCP. Отдельный наблюдатель проверяет ACL и метку. Издатель подписывает наблюдения, а потребитель получает отчёт из реестра и проверяет его с публичным ключом и своими требованиями.

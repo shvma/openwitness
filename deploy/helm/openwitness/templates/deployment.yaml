@@ -53,7 +53,7 @@ spec:
             - --listen
             - 0.0.0.0:8089
             - --allow-non-loopback
-            {{- if .Values.metrics.enabled }}
+            {{- if (default dict .Values.metrics).enabled }}
             - --metrics
             {{- end }}
           ports:
