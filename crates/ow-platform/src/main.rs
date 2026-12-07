@@ -142,6 +142,9 @@ enum Operation {
         /// Permit a non-loopback listener behind an operator-managed access boundary.
         #[arg(long)]
         allow_non_loopback: bool,
+        /// Expose fixed-cardinality counters and latency at /metrics.
+        #[arg(long)]
+        metrics: bool,
     },
     /// Validate a local admission catalog and print its fingerprint.
     CatalogFingerprint {
@@ -435,12 +438,14 @@ fn run(command: Operation) -> Result<u8> {
             expected_catalog_sha256,
             listen,
             allow_non_loopback,
+            metrics,
         } => {
-            gate::serve(
+            gate::serve_with_metrics(
                 &catalog,
                 listen,
                 allow_non_loopback,
                 expected_catalog_sha256.as_deref(),
+                metrics,
             )?;
             Ok(0)
         }

@@ -35,7 +35,7 @@ jobs:
         run: |
           cargo +1.95.0 build --locked -p ow-platform -p ow-harness -p ow-fixture -p ow-stand
           python3 adapters/github-issue/check_harness.py --bin-dir target/debug
-          python3 scripts/demo.py --output "${RUNNER_TEMP}/ow-demo"
+          python3 scripts/demo.py --check-gate-load --output "${RUNNER_TEMP}/ow-demo"
           python3 -B scripts/suite-demo.py --output "${RUNNER_TEMP}/ow-suite"
           python3 -B scripts/provenance-demo.py --output "${RUNNER_TEMP}/ow-provenance"
           python3 -B scripts/dispatch-demo.py --output "${RUNNER_TEMP}/ow-dispatch"

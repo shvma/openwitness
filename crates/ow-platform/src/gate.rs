@@ -18,6 +18,7 @@ use axum::{
     body::{Bytes, to_bytes},
     extract::{Request, State},
     http::{HeaderValue, StatusCode, header},
+    middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -59,6 +60,7 @@ const CATALOG_DIGEST_HEADER: &str = "x-openwitness-catalog-sha256";
 const MAX_REQUEST_BYTES: usize = 24 * 1024 * 1024;
 const MAX_DECISION_BYTES: usize = 1024 * 1024;
 const MAX_PARALLEL_REQUESTS: usize = 8;
+const MAX_PARALLEL_REVIEWS: usize = 2;
 const MAX_CONNECTIONS: usize = 128;
 const MAX_HTTP_BUFFER: usize = 32 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -242,8 +244,29 @@ impl<'de> Deserialize<'de> for ScenarioAttestations {
 
 struct GateState {
     active: RwLock<Option<Arc<CatalogSnapshot>>>,
+    admit: RequestBudget,
+    reviews: RequestBudget,
+    metrics: metrics::Metrics,
+}
+
+mod metrics;
+
+struct RequestBudget {
+    limit: usize,
+    timeout: Duration,
     capacity: Arc<Semaphore>,
     body_capacity: Arc<Semaphore>,
+}
+
+impl RequestBudget {
+    fn new(limit: usize, timeout: Duration, requests: usize, bytes: usize) -> Self {
+        Self {
+            limit,
+            timeout,
+            capacity: Arc::new(Semaphore::new(requests)),
+            body_capacity: Arc::new(Semaphore::new(bytes)),
+        }
+    }
 }
 
 struct CatalogSnapshot {
@@ -257,8 +280,19 @@ impl GateState {
     fn new(active: CatalogSnapshot) -> Self {
         Self {
             active: RwLock::new(Some(Arc::new(active))),
-            capacity: Arc::new(Semaphore::new(MAX_PARALLEL_REQUESTS)),
-            body_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_BODY_BYTES)),
+            admit: RequestBudget::new(
+                MAX_REQUEST_BYTES,
+                Duration::from_secs(10),
+                MAX_PARALLEL_REQUESTS,
+                MAX_IN_FLIGHT_BODY_BYTES,
+            ),
+            reviews: RequestBudget::new(
+                MAX_REVIEW_BYTES,
+                Duration::from_secs(2),
+                MAX_PARALLEL_REVIEWS,
+                MAX_PARALLEL_REVIEWS * MAX_REVIEW_BYTES,
+            ),
+            metrics: metrics::Metrics::default(),
         }
     }
 
@@ -474,9 +508,8 @@ async fn readiness(State(state): State<Arc<GateState>>) -> Response {
 }
 
 async fn request_body(
-    state: &GateState,
+    budget: &RequestBudget,
     request: Request,
-    limit: usize,
 ) -> Result<(Bytes, OwnedSemaphorePermit, OwnedSemaphorePermit), Box<Response>> {
     let content_type = request
         .headers()
@@ -498,29 +531,32 @@ async fn request_body(
         .get(header::CONTENT_LENGTH)
         .and_then(|header| header.to_str().ok())
         .and_then(|length| length.parse::<u64>().ok())
-        .unwrap_or(limit as u64);
-    if content_length > limit as u64 {
+        .unwrap_or(budget.limit as u64);
+    if content_length > budget.limit as u64 {
         return Err(Box::new(error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "request body exceeds limit",
         )));
     }
-    let Ok(capacity) = Arc::clone(&state.capacity).try_acquire_owned() else {
-        return Err(Box::new(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "admission service busy",
+    let Ok(capacity) = Arc::clone(&budget.capacity).try_acquire_owned() else {
+        return Err(Box::new(metrics::classified(
+            error(StatusCode::SERVICE_UNAVAILABLE, "admission service busy"),
+            metrics::Outcome::Busy,
         )));
     };
     let Ok(body_capacity) =
-        Arc::clone(&state.body_capacity).try_acquire_many_owned(content_length as u32)
+        Arc::clone(&budget.body_capacity).try_acquire_many_owned(content_length as u32)
     else {
-        return Err(Box::new(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "admission request byte budget is busy",
+        return Err(Box::new(metrics::classified(
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "admission request byte budget is busy",
+            ),
+            metrics::Outcome::Busy,
         )));
     };
     let body = match tokio::time::timeout(
-        Duration::from_secs(10),
+        budget.timeout,
         to_bytes(request.into_body(), content_length as usize),
     )
     .await
@@ -543,11 +579,10 @@ async fn request_body(
 }
 
 async fn handle(State(state): State<Arc<GateState>>, request: Request) -> Response {
-    let (body, capacity, body_capacity) =
-        match request_body(&state, request, MAX_REQUEST_BYTES).await {
-            Ok(body) => body,
-            Err(response) => return *response,
-        };
+    let (body, capacity, body_capacity) = match request_body(&state.admit, request).await {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
     tokio::task::spawn_blocking(move || {
         let _capacity = capacity;
         let _body_capacity = body_capacity;
@@ -610,11 +645,10 @@ async fn handle(State(state): State<Arc<GateState>>, request: Request) -> Respon
 }
 
 async fn handle_kubernetes(State(state): State<Arc<GateState>>, request: Request) -> Response {
-    let (body, capacity, body_capacity) =
-        match request_body(&state, request, MAX_REVIEW_BYTES).await {
-            Ok(body) => body,
-            Err(response) => return *response,
-        };
+    let (body, capacity, body_capacity) = match request_body(&state.reviews, request).await {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
     tokio::task::spawn_blocking(move || {
         let _capacity = capacity;
         let _body_capacity = body_capacity;
@@ -649,8 +683,16 @@ async fn handle_kubernetes(State(state): State<Arc<GateState>>, request: Request
         if !state.still_active(&snapshot) {
             return catalog_unavailable();
         }
+        let outcome = if result.is_ok() {
+            metrics::Outcome::Allow
+        } else {
+            metrics::Outcome::Deny
+        };
         let response = review.response(result.err());
-        with_catalog(Json(response).into_response(), &snapshot)
+        metrics::classified(
+            with_catalog(Json(response).into_response(), &snapshot),
+            outcome,
+        )
     })
     .await
     .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "admission worker failed"))
@@ -717,6 +759,16 @@ pub fn serve(
     allow_non_loopback: bool,
     expected: Option<&str>,
 ) -> Result<()> {
+    serve_with_metrics(path, address, allow_non_loopback, expected, false)
+}
+
+pub fn serve_with_metrics(
+    path: &Path,
+    address: SocketAddr,
+    allow_non_loopback: bool,
+    expected: Option<&str>,
+    enable_metrics: bool,
+) -> Result<()> {
     ensure!(
         address.ip().is_loopback() || allow_non_loopback,
         "admission service requires --allow-non-loopback for a non-loopback address"
@@ -759,11 +811,20 @@ pub fn serve(
             };
             let listener = TcpListener::bind(address).await?;
             eprintln!("openwitness listening on {}", listener.local_addr()?);
-            let app = Router::new()
+            let mut app = Router::new()
+                .route("/v1/admit", post(handle))
+                .route("/v1/kubernetes/admission", post(handle_kubernetes));
+            if enable_metrics {
+                app = app
+                    .route_layer(middleware::from_fn_with_state(
+                        Arc::clone(&state),
+                        metrics::record,
+                    ))
+                    .route("/metrics", get(metrics::scrape));
+            }
+            let app = app
                 .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
                 .route("/readyz", get(readiness))
-                .route("/v1/admit", post(handle))
-                .route("/v1/kubernetes/admission", post(handle_kubernetes))
                 .with_state(state);
             serve_http(listener, app, shutdown, HEADER_TIMEOUT)
                 .await

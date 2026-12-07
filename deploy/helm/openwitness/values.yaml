@@ -11,6 +11,10 @@ catalog:
 fullnameOverride: ""
 replicaCount: 1
 
+metrics:
+  # Scrape /metrics through the same private Service and NetworkPolicy.
+  enabled: false
+
 networkPolicy:
   # Each peer must identify pods. Add a namespaceSelector for cross-namespace clients.
   ingressFrom: []

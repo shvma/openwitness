@@ -3,13 +3,16 @@
 
 import argparse
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import http.client
 import json
+import math
 from pathlib import Path
 import selectors
 import subprocess
 import tempfile
+import time
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -53,7 +56,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def run(bins, output):
+def run(bins, output, *, check_gate_load=False):
     output.mkdir(parents=True, exist_ok=True)
     publisher = output / "publisher"
     consumer = output / "consumer"
@@ -233,7 +236,7 @@ def run(bins, output):
         command(*guard_issue, expected=2)
         require(not (consumer / "mixed-capture.dsse.json").exists(), "mixed run was signed")
         run_trace(cli, output, observation_paths["acl-drift"])
-        gate_cases = run_gate(cli, consumer, capture_paths, admissions)
+        gate_cases = run_gate(cli, consumer, capture_paths, admissions, check_gate_load=check_gate_load)
         lifecycle_cases = run_lifecycle(bins, output / "lifecycle", private, policy)
 
     save(output / "summary.json", {
@@ -336,7 +339,7 @@ def run_replay(cli, consumer, policy, capture, envelope):
     return {"recorded_decision_matched": True, "historical": "allow", "what_if": "deny"}
 
 
-def run_gate(cli, consumer, captures, admissions):
+def run_gate(cli, consumer, captures, admissions, *, check_gate_load=False):
     catalog = consumer / "catalog.json"
     save(catalog, {
         "schema": "openwitness.gate/v1",
@@ -351,9 +354,12 @@ def run_gate(cli, consumer, captures, admissions):
         ],
     })
     cases = {}
+    serve = [str(cli), "serve", "--catalog", str(catalog), "--listen", "127.0.0.1:0"]
+    if check_gate_load:
+        serve.append("--metrics")
     # The admission endpoint binds only to a loopback socket and selects policy from its catalog.
     with subprocess.Popen(
-        [str(cli), "serve", "--catalog", str(catalog), "--listen", "127.0.0.1:0"],
+        serve,
         stderr=subprocess.PIPE, text=True,
     ) as process:
         try:
@@ -433,11 +439,101 @@ def run_gate(cli, consumer, captures, admissions):
 
             payload = json.dumps(request_payload("release-baseline", baseline)).encode()
             request_case("allow_after_invalid_requests", payload, 200)
+            if check_gate_load:
+                tested = check_admission_load(
+                    line.split()[-1],
+                    [(json.dumps(request_payload(mode, envelope)).encode(), status, verdict)
+                     for mode, envelope, status, verdict in (
+                         ("release-baseline", baseline, 200, "allow"),
+                         ("release-candidate", candidate, 403, "deny"),
+                         ("release-baseline", None, 409, "review"),
+                     )],
+                )
+                save(consumer / "gate-load.json", tested)
         finally:
             if process.poll() is None:
                 process.terminate()
             process.wait(timeout=10)
     return cases
+
+
+def check_admission_load(address, decisions):
+    admit, webhook = "/v1/admit", "/v1/kubernetes/admission"
+    headers = {"Content-Type": "application/json"}
+
+    def exchange(method, path, body=None):
+        with contextlib.closing(http.client.HTTPConnection(address, timeout=5)) as connection:
+            connection.request(method, path, body, headers if body else {})
+            with connection.getresponse() as response:
+                return response.status, response.read()
+
+    def timed(case):
+        payload, expected_status, expected_verdict = case
+        start = time.perf_counter_ns()
+        status, response = exchange("POST", admit, payload)
+        latency_ms = (time.perf_counter_ns() - start) / 1_000_000
+        require(status == expected_status and json.loads(response)["status"] == expected_verdict,
+                f"mixed load returned the wrong decision for {expected_verdict}")
+        return latency_ms
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        samples = sorted(pool.map(timed, decisions * 32))
+
+    review = json.dumps({
+        "apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "request": {
+            "uid": "load-fixture", "namespace": "unconfigured",
+            "resource": {"group": "", "version": "v1", "resource": "pods"},
+            "operation": "CREATE", "object": {"apiVersion": "v1", "kind": "Pod", "spec": {
+                "nodeSelector": {"kubernetes.io/os": "linux", "kubernetes.io/arch": "amd64"},
+                "containers": [{"image": "registry.example/fixture@sha256:" + "a" * 64}],
+            }},
+        },
+    }).encode()
+
+    @contextlib.contextmanager
+    def hold_bodies(path, route, count, declared_length):
+        def wait_for_in_flight(want):
+            marker = f'openwitness_gate_in_flight_requests{{route="{route}"}} {want}'.encode()
+            for _ in range(40):
+                status, metrics = exchange("GET", "/metrics")
+                if status == 200 and marker in metrics.splitlines():
+                    return
+                time.sleep(0.02)
+            raise RuntimeError(f"load fixture could not observe {want} active {route} slots")
+
+        with contextlib.ExitStack() as stack:
+            for _ in range(count):
+                connection = stack.enter_context(contextlib.closing(http.client.HTTPConnection(address, timeout=5)))
+                connection.putrequest("POST", path)
+                connection.putheader("Content-Type", "application/json")
+                connection.putheader("Content-Length", str(declared_length))
+                connection.endheaders(b"{")
+            wait_for_in_flight(count)
+            yield
+        wait_for_in_flight(0)
+
+    for count, length in ((8, 8), (2, 24 * 1024 * 1024)):
+        with hold_bodies(admit, "admit", count, length):
+            require(exchange("POST", admit, decisions[0][0])[0] == 503, "API did not shed excess load")
+            status, body = exchange("POST", webhook, review)
+            require(status == 200 and json.loads(body)["response"]["allowed"] is False,
+                    "API load prevented the webhook from reaching its decision")
+    with hold_bodies(webhook, "kubernetes_admission", 2, 8):
+        require(exchange("POST", webhook, review)[0] == 503, "webhook did not shed excess load")
+        require(exchange("POST", admit, decisions[0][0])[0] == 200,
+                "webhook load prevented an approved API request")
+
+    status, metrics = exchange("GET", "/metrics")
+    require(status == 200 and SUBJECT.encode() not in metrics and b"registry.example" not in metrics,
+            "metrics failed or exposed fixture identity")
+    for route, outcome, expected in (("admit", "busy", 2), ("kubernetes_admission", "busy", 1),
+                                      ("kubernetes_admission", "deny", 2)):
+        expected_line = f'openwitness_gate_requests_total{{route="{route}",outcome="{outcome}"}} {expected}'
+        require(expected_line.encode() in metrics.splitlines(), f"incorrect metric for {route}/{outcome}")
+    return {"requests": len(samples), "parallel_clients": 6,
+            "p95_ms": round(samples[math.ceil(0.95 * len(samples)) - 1], 3),
+            "p99_ms": round(samples[math.ceil(0.99 * len(samples)) - 1], 3),
+            "isolated_budgets": ["api_slots", "api_bytes", "webhook_slots"]}
 
 
 def run_trace(cli, output, observations):
@@ -489,6 +585,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
     parser.add_argument("--output", type=Path, help="new empty output directory")
+    parser.add_argument("--check-gate-load", action="store_true", help="exercise bounded load on both Gate endpoints")
     options = parser.parse_args()
     if options.output is not None and options.output.exists():
         parser.error("--output must be a new directory")
@@ -498,7 +595,7 @@ def main():
         else tempfile.TemporaryDirectory(prefix="openwitness-demo-")
     )
     with directory as output:
-        run(options.bin_dir.resolve(), Path(output).resolve())
+        run(options.bin_dir.resolve(), Path(output).resolve(), check_gate_load=options.check_gate_load)
         if options.output is not None:
             print(Path(output).resolve())
 

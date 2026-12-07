@@ -1,20 +1,22 @@
 //! Wire format and backend for the local mutation attribution fixture.
 
 use std::collections::BTreeMap;
-use std::io::{self, BufReader, Read, stdout};
+use std::io::{BufReader, stdout};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::history::{Database, IdempotentWrite};
 use crate::recipient::RecipientClient;
-use crate::{DEADLINE, exchange, read_message, write_message};
+use crate::{DEADLINE, DeadlineStream, exchange, read_message, write_message};
 
 pub const RESOURCE_ID: &str = "fixture";
 pub const MAX_GRANT_LIFETIME_SECONDS: u64 = 300;
-const MAX_GRANTS: usize = 64;
+const MAX_ACTIVE_GRANTS: usize = 64;
+const MAX_RETAINED_GRANTS: usize = 4096;
+const MEMORY_RECEIPT_GRACE_SECONDS: u64 = 300;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -200,6 +202,7 @@ pub(crate) fn serve_history() -> Result<()> {
     serve_with_state(State {
         records: Records::Postgres(Box::new(Database::writer()?)),
         grants: BTreeMap::new(),
+        clock_floor: 0,
     })
 }
 
@@ -207,6 +210,7 @@ pub(crate) fn serve_history_http() -> Result<()> {
     serve_with_state(State {
         records: Records::Recipient(RecipientClient::connect()?),
         grants: BTreeMap::new(),
+        clock_floor: 0,
     })
 }
 
@@ -238,12 +242,12 @@ fn serve_with_state(mut state: State) -> Result<()> {
         let mut connection = connection?;
         if let Ok(request) = read_request(&mut connection) {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-            let reply = match state.handle(request, &readiness, now) {
+            let reply = match state.handle(request, &readiness, now, Instant::now()) {
                 Ok(reply) => reply,
-                Err(_) if matches!(state.records, Records::Recipient(_)) => {
+                Err(_) if !matches!(state.records, Records::Memory { .. }) => {
                     // Closing this request preserves an unknown outcome without
                     // retrying the recipient or restarting the gateway.
-                    eprintln!("history recipient request did not complete");
+                    eprintln!("history backend request did not complete");
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -256,29 +260,10 @@ fn serve_with_state(mut state: State) -> Result<()> {
 
 fn read_request(connection: &mut TcpStream) -> Result<Request> {
     connection.set_write_timeout(Some(DEADLINE))?;
-    let stream = FrameReader {
-        connection,
-        deadline: Instant::now() + DEADLINE,
-    };
+    let stream = DeadlineStream::new(connection, Instant::now() + DEADLINE);
     let message =
         read_message(&mut BufReader::new(stream))?.context("missing attribution request")?;
     Ok(serde_json::from_slice(&message)?)
-}
-
-struct FrameReader<'a> {
-    connection: &'a mut TcpStream,
-    deadline: Instant,
-}
-
-impl Read for FrameReader<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::from(io::ErrorKind::TimedOut));
-        }
-        self.connection.set_read_timeout(Some(remaining))?;
-        self.connection.read(buffer)
-    }
 }
 
 pub(crate) fn random_id() -> Result<String> {
@@ -296,13 +281,14 @@ pub(crate) fn valid_digest(digest: &str) -> bool {
 
 struct Grant {
     ticket: String,
+    expires_at: u64,
+    deadline: Instant,
     state: GrantState,
 }
 
 enum GrantState {
     Armed {
         mutation: Mutation,
-        expires_at: u64,
         idempotency: Option<IdempotencyKey>,
     },
     Committed(Commit),
@@ -312,6 +298,24 @@ enum GrantState {
 struct State {
     records: Records,
     grants: BTreeMap<String, Grant>,
+    clock_floor: u64,
+}
+
+impl Grant {
+    fn is_live(&self, now: u64, instant: Instant) -> bool {
+        now < self.expires_at && instant < self.deadline
+    }
+
+    fn memory_receipt(&self, now: u64) -> Option<&Commit> {
+        match &self.state {
+            GrantState::Committed(commit)
+                if now < self.expires_at.saturating_add(MEMORY_RECEIPT_GRACE_SECONDS) =>
+            {
+                Some(commit)
+            }
+            _ => None,
+        }
+    }
 }
 
 enum Records {
@@ -389,7 +393,15 @@ impl State {
                 revision: 0,
             },
             grants: BTreeMap::new(),
+            clock_floor: 0,
         }
+    }
+
+    fn collect_expired_grants(&mut self, now: u64) {
+        let in_memory = matches!(self.records, Records::Memory { .. });
+        self.grants.retain(|_, grant| {
+            now < grant.expires_at || (in_memory && grant.memory_receipt(now).is_some())
+        });
     }
 
     fn handle(
@@ -397,7 +409,11 @@ impl State {
         request: Request,
         roles: &AttributionReadiness,
         now: u64,
+        instant: Instant,
     ) -> Result<Reply> {
+        // An expired ticket must not become live if wall-clock time moves backwards.
+        self.clock_floor = self.clock_floor.max(now);
+        let now = self.clock_floor;
         let token = request.token;
         match request.operation {
             Operation::Arm {
@@ -407,14 +423,27 @@ impl State {
                 expires_at,
                 idempotency,
             } if token == roles.controller_token && epoch == roles.epoch => {
+                self.collect_expired_grants(now);
+                let Some(lifetime) = expires_at
+                    .checked_sub(now)
+                    .filter(|seconds| (1..=MAX_GRANT_LIFETIME_SECONDS).contains(seconds))
+                else {
+                    return Ok(Reply::Rejected);
+                };
                 if !self.records.accepts(&mutation)
                     || !self.records.accepts_idempotency(idempotency.as_ref())
                     || !valid_digest(&intent_sha256)
-                    || self.grants.len() == MAX_GRANTS
+                    || self.grants.len() >= MAX_RETAINED_GRANTS
+                    || self
+                        .grants
+                        .values()
+                        .filter(|grant| {
+                            matches!(grant.state, GrantState::Armed { .. })
+                                && grant.is_live(now, instant)
+                        })
+                        .count()
+                        >= MAX_ACTIVE_GRANTS
                     || self.grants.contains_key(&intent_sha256)
-                    || !expires_at.checked_sub(now).is_some_and(|remaining| {
-                        (1..=MAX_GRANT_LIFETIME_SECONDS).contains(&remaining)
-                    })
                 {
                     return Ok(Reply::Rejected);
                 }
@@ -431,24 +460,27 @@ impl State {
                     intent_sha256,
                     Grant {
                         ticket: ticket.clone(),
+                        expires_at,
+                        deadline: instant + Duration::from_secs(lifetime),
                         state: GrantState::Armed {
                             mutation,
-                            expires_at,
                             idempotency,
                         },
                     },
                 );
                 Ok(Reply::Armed { ticket })
             }
-            Operation::Apply { mutation } => self.apply(&token, mutation, now),
+            Operation::Apply { mutation } => self.apply(&token, mutation, now, instant),
             Operation::Disarm {
                 epoch,
                 intent_sha256,
-            } if token == roles.controller_token && epoch == roles.epoch => {
-                let Some(grant) = self.grants.get_mut(&intent_sha256) else {
-                    return Ok(Reply::Rejected);
-                };
-                if matches!(grant.state, GrantState::Armed { .. }) {
+            } if token == roles.controller_token
+                && epoch == roles.epoch
+                && valid_digest(&intent_sha256) =>
+            {
+                if let Some(grant) = self.grants.get_mut(&intent_sha256)
+                    && matches!(grant.state, GrantState::Armed { .. })
+                {
                     grant.state = GrantState::Disarmed;
                 }
                 Ok(Reply::Disarmed)
@@ -471,13 +503,11 @@ impl State {
             {
                 let observed = match &self.records {
                     Records::Memory { label, revision } => {
-                        let receipt =
-                            self.grants
-                                .get(&intent_sha256)
-                                .and_then(|grant| match &grant.state {
-                                    GrantState::Committed(commit) => Some(commit.clone()),
-                                    _ => None,
-                                });
+                        let receipt = self
+                            .grants
+                            .get(&intent_sha256)
+                            .and_then(|grant| grant.memory_receipt(now))
+                            .cloned();
                         RecordSnapshot {
                             label: label.clone(),
                             revision: *revision,
@@ -503,19 +533,24 @@ impl State {
         }
     }
 
-    fn apply(&mut self, token: &str, mutation: Mutation, now: u64) -> Result<Reply> {
+    fn apply(
+        &mut self,
+        token: &str,
+        mutation: Mutation,
+        now: u64,
+        instant: Instant,
+    ) -> Result<Reply> {
         let Some((intent, grant, expires_at, idempotency)) =
             self.grants.iter_mut().find_map(|(intent, grant)| {
                 let GrantState::Armed {
                     mutation: planned,
-                    expires_at,
                     idempotency,
                 } = &grant.state
                 else {
                     return None;
                 };
-                let expires_at = *expires_at;
-                if grant.ticket != token || planned != &mutation || now >= expires_at {
+                let expires_at = grant.expires_at;
+                if grant.ticket != token || planned != &mutation || !grant.is_live(now, instant) {
                     return None;
                 }
                 let idempotency = idempotency.clone();
@@ -524,11 +559,8 @@ impl State {
         else {
             return Ok(Reply::Rejected);
         };
-        if matches!(self.records, Records::Recipient(_)) {
-            // A transport failure can conceal a committed mutation. The ticket
-            // is spent before sending the one HTTP attempt.
-            grant.state = GrantState::Disarmed;
-        }
+        // Spend the ticket before writing. A missing backend reply can conceal a commit.
+        grant.state = GrantState::Disarmed;
         if let Some(key) = idempotency {
             return Ok(
                 match self
@@ -604,6 +636,16 @@ mod tests {
         }
 
         fn send(&mut self, token: &str, operation: Operation, now: u64) -> Result<Reply> {
+            self.send_at(token, operation, now, Instant::now())
+        }
+
+        fn send_at(
+            &mut self,
+            token: &str,
+            operation: Operation,
+            now: u64,
+            instant: Instant,
+        ) -> Result<Reply> {
             self.state.handle(
                 Request {
                     token: token.to_owned(),
@@ -611,6 +653,7 @@ mod tests {
                 },
                 &self.roles,
                 now,
+                instant,
             )
         }
 
@@ -845,23 +888,95 @@ mod tests {
     }
 
     #[test]
-    fn closed_grants_remain_reserved_at_capacity() -> Result<()> {
+    fn closed_grants_release_live_slots_without_allowing_replay() -> Result<()> {
         let mut fixture = Fixture::new();
-        for index in 0..MAX_GRANTS {
+        for index in 0..=MAX_ACTIVE_GRANTS {
             let intent = format!("{index:064x}");
-            fixture.ticket(&intent, NOW + 1)?;
+            let ticket = fixture.ticket(&intent, NOW + 1)?;
             assert!(matches!(
-                fixture.send(CONTROLLER, disarm(EPOCH, &intent), NOW)?,
-                Reply::Disarmed
+                fixture.send(&ticket, apply("ready"), NOW)?,
+                Reply::Written
+            ));
+            assert!(matches!(
+                fixture.send(CONTROLLER, arm(EPOCH, &intent, NOW + 1), NOW)?,
+                Reply::Rejected
+            ));
+            assert!(matches!(
+                fixture.send(&ticket, apply("ready"), NOW)?,
+                Reply::Rejected
             ));
         }
-        let new_intent = format!("{MAX_GRANTS:064x}");
+        let terminal = format!("{MAX_ACTIVE_GRANTS:064x}");
+        assert_eq!(
+            fixture
+                .observe(&terminal, NOW + 1)?
+                .receipt
+                .unwrap()
+                .revision,
+            (MAX_ACTIVE_GRANTS + 1) as u64
+        );
+        assert!(
+            fixture
+                .observe(&terminal, NOW + 1 + MEMORY_RECEIPT_GRACE_SECONDS)?
+                .receipt
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expired_live_grants_free_capacity_and_stay_expired_on_clock_rollback() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let stale_ticket = fixture.ticket(&format!("{:064x}", 0), NOW + 1)?;
+        for index in 1..MAX_ACTIVE_GRANTS {
+            fixture.ticket(&format!("{index:064x}"), NOW + 1)?;
+        }
+        let new_intent = format!("{MAX_ACTIVE_GRANTS:064x}");
         assert!(matches!(
             fixture.send(CONTROLLER, arm(EPOCH, &new_intent, NOW + 1), NOW)?,
             Reply::Rejected
         ));
-        assert_eq!(fixture.state.grants.len(), MAX_GRANTS);
+        assert!(matches!(
+            fixture.send(&stale_ticket, apply("ready"), NOW + 1)?,
+            Reply::Rejected
+        ));
+        assert!(matches!(
+            fixture.send(&stale_ticket, apply("ready"), NOW)?,
+            Reply::Rejected
+        ));
+        assert!(matches!(
+            fixture.send(CONTROLLER, arm(EPOCH, &new_intent, NOW + 2), NOW + 1)?,
+            Reply::Armed { .. }
+        ));
+        assert_eq!(fixture.state.grants.len(), 1);
+        assert!(matches!(
+            fixture.send(CONTROLLER, disarm(EPOCH, &format!("{:064x}", 0)), NOW + 1)?,
+            Reply::Disarmed
+        ));
         assert_eq!(fixture.observe(&new_intent, NOW)?.revision, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_ticket_expires_after_elapsed_time_even_before_wall_clock_catches_up() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let intent = "b".repeat(64);
+        let start = Instant::now();
+        let Reply::Armed { ticket } =
+            fixture.send_at(CONTROLLER, arm(EPOCH, &intent, NOW + 2), NOW, start)?
+        else {
+            bail!("fixture did not arm the grant");
+        };
+        let deadline = start + Duration::from_secs(2);
+        assert!(matches!(
+            fixture.send_at(&ticket, apply("ready"), NOW - 1, deadline)?,
+            Reply::Rejected
+        ));
+        assert!(matches!(
+            fixture.send_at(CONTROLLER, arm(EPOCH, &intent, NOW + 2), NOW, deadline)?,
+            Reply::Rejected
+        ));
+        assert_eq!(fixture.observe(&intent, NOW)?.revision, 0);
         Ok(())
     }
 }
