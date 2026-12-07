@@ -18,6 +18,9 @@ DOCUMENT = {
 }
 BODY = json.dumps(DOCUMENT).encode()
 DIFFERENT_ISSUE = json.dumps(DOCUMENT | {"id": 6879012346}).encode()
+REPOSITORY = {"id": 1296269, "full_name": "example/tracker", "owner": {"id": 51}}
+REPOSITORY_ROUTE = "/repos/Example/Tracker"
+ISSUE_ROUTE = f"{REPOSITORY_ROUTE}/issues/12"
 
 
 class Response:
@@ -42,18 +45,27 @@ class FakeHttpsConnection:
             raise ValueError("unexpected fixture host or timeout")
 
     def request(self, method, route, headers):
-        if (method, route) != ("GET", "/repos/Example/Tracker/issues/12"):
+        if method != "GET" or route not in (REPOSITORY_ROUTE, ISSUE_ROUTE):
             raise ValueError("unexpected fixture request")
         if "Authorization" in headers:
             raise ValueError("fixture credentials must be absent")
+        self.route = route
 
     def getresponse(self):
+        case = os.environ["OPENWITNESS_MOCK_GITHUB"]
+        if self.route == REPOSITORY_ROUTE:
+            identity = {
+                "different-repository": {"id": 1296270},
+                "different-owner": {"owner": {"id": 52}},
+            }.get(case, {})
+            body = json.dumps(REPOSITORY | identity).encode()
+            return Response(200, body, len(body))
         status, body, expected_length = {
             "available": (200, BODY, len(BODY)),
             "missing": (404, BODY, len(BODY)),
             "truncated": (200, BODY, len(BODY) + 3),
             "different-issue": (200, DIFFERENT_ISSUE, len(DIFFERENT_ISSUE)),
-        }[os.environ["OPENWITNESS_MOCK_GITHUB"]]
+        }[case]
         return Response(status, body, expected_length)
 
     def close(self):

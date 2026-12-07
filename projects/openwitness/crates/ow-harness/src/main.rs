@@ -7,9 +7,12 @@ mod observer;
 use anyhow::{Context, Result, bail, ensure};
 use budget::JsonBudget;
 use dispatch_run::GuardedRun;
-use mcp::{Client, MAX_JSON_BYTES, Protocol, Response, SCHEMA_VALIDATION_PROFILE, ToolSchemas};
+use mcp::{
+    Client, MAX_JSON_BYTES, Protocol, Response, SCHEMA_VALIDATION_PROFILE, ToolSchemas,
+    read_tool_catalog,
+};
 use observer::{Observer, read_environment, start_stand};
-use ow_core::effects::parse_exact_json;
+use ow_core::effects::{EvidenceState, Phase, Snapshot, parse_exact_json};
 use ow_core::interface::sha256_hex;
 use ow_platform::dispatch::{BusinessOperation, Outcome, StandTarget};
 use ow_platform::{digest_file, read_file_limited, release::unix_time};
@@ -24,6 +27,7 @@ use tokio::process::Child;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 const SCENARIO_SCHEMA: &str = "openwitness.scenario/v1";
+const PRE_START_SCHEMA: &str = "openwitness.pre-start-evidence/v1";
 const FIXTURE_READER: &str = "fixture-reader";
 const MAX_STEPS: usize = 64;
 const MAX_READS: usize = 128;
@@ -40,7 +44,8 @@ ow-harness run --scenario FILE --output FILE [--capture FILE] [--transcript FILE
     [--observer-context NAME=VALUE]... [--timeout-ms N] [--run-timeout-ms N]
     [--run-id ID] [--dispatch FILE] [--mcp-protocol VERSION] -- MCP_EXECUTABLE [ARG]...
 ow-harness guard-plan --scenario FILE --output FILE --run-id ID
-    --principal ID --dispatch-policy FILE [--observer NAME=EXECUTABLE]...
+    --principal ID --dispatch-policy FILE [--interface TOOLS_LIST_FILE]
+    [--observer NAME=EXECUTABLE]...
     [--env NAME]... [--observer-env NAME]... [--observer-context NAME=VALUE]...
     [--timeout-ms N] [--run-timeout-ms N] [--mcp-protocol VERSION] -- MCP_EXECUTABLE [ARG]...
 Loopback attribution with guard-plan and guarded run:
@@ -58,6 +63,8 @@ Docker transport for run and plan: use --docker-socket ABSOLUTE_PATH -- /absolut
     Run additionally requires --docker-container-id ID. --env and --run-id are unavailable.
     Run can use --observer-env-stdin to supply the declared observer values as a JSON object.
     Use --docker-attach-running in both modes when the trusted runner starts the container itself.
+    Before starting it, the trusted runner can use pre-start with the same Docker options,
+    --docker-container-id ID and --output FILE. Pass that file to run as --pre-start-evidence FILE.
 ow-harness demo --fixture EXECUTABLE --stand EXECUTABLE --mode MODE --output FILE
     [--scenario FILE] [--capture FILE] [--transcript FILE] [--timeout-ms N]
     [--run-timeout-ms N] [--run-id ID]
@@ -70,6 +77,8 @@ Modes: baseline, compatible, acl-drift, label-drift, uncheckable, release.";
 struct Scenario {
     schema: String,
     steps: Vec<Step>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pre_start_observe: Vec<Observation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     observe: Vec<Observation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -141,6 +150,16 @@ struct RunOutput {
     transcript: Option<Value>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreStartEvidence {
+    schema: String,
+    container_id: String,
+    scenario_sha256: String,
+    configuration_sha256: String,
+    snapshots: Vec<Snapshot>,
+}
+
 #[derive(Clone, Copy)]
 struct RunTiming {
     operation_timeout: Duration,
@@ -209,11 +228,17 @@ async fn run(mut options: Options, finishes_by: Instant) -> Result<()> {
         .get("dispatch")
         .map(|path| GuardedRun::load(Path::new(path), &mut plan))
         .transpose()?;
-    let dispatch_policy = if options.mode == "guard-plan" {
+    let dispatch_plan = if options.mode == "guard-plan" {
         let path = input_path(options.required("dispatch-policy")?)?;
         let policy = ow_platform::parse_json(&ow_platform::read_text(&path)?)?;
         plan.inputs.insert(path);
-        Some(policy)
+        let interface = options
+            .flags
+            .get("interface")
+            .map(|path| input_path(path))
+            .transpose()?;
+        plan.inputs.extend(interface.iter().cloned());
+        Some((policy, interface))
     } else {
         None
     };
@@ -222,16 +247,36 @@ async fn run(mut options: Options, finishes_by: Instant) -> Result<()> {
         return write_requirements(&output, &plan.scenario_hash, &plan.configuration_hash);
     }
     let run_id = options.run_id()?;
-    if let Some(policy) = dispatch_policy {
+    let timing = RunTiming {
+        operation_timeout: deadline,
+        finishes_by,
+    };
+    if let Some((policy, interface)) = dispatch_plan {
         return plan
             .dispatch_plan(
                 &run_id,
                 options.required("principal")?,
                 &policy,
                 &output,
-                deadline,
+                interface.as_deref(),
+                timing,
             )
             .await;
+    }
+    if options.mode == "pre-start" {
+        return plan.write_pre_start(&run_id, timing, &output).await;
+    }
+
+    let mut observation_budget = JsonBudget::new(MAX_OBSERVATIONS_BYTES, OBSERVATION_BUDGET_LABEL);
+    let mut snapshots = Vec::new();
+    if let Some(path) = options.flags.get("pre-start-evidence") {
+        let path = input_path(path)?;
+        ensure!(path != output, "output would overwrite pre-start evidence");
+        snapshots = plan.read_pre_start(&path, &run_id)?;
+        for snapshot in &snapshots {
+            observation_budget.account(snapshot)?;
+        }
+        plan.inputs.insert(path);
     }
     let mut capture = options.optional_output("capture", &plan.inputs)?;
     let mut transcript = options.optional_output("transcript", &plan.inputs)?;
@@ -251,16 +296,30 @@ async fn run(mut options: Options, finishes_by: Instant) -> Result<()> {
         "output paths must be distinct"
     );
 
-    let timing = RunTiming {
-        operation_timeout: deadline,
-        finishes_by,
-    };
     ensure!(
         Instant::now() + plan.scenario.minimum_wait() < finishes_by,
         "overall run timed out: scheduled observation waits exceed the remaining run budget"
     );
+    if !options.flags.contains_key("docker-socket") {
+        plan.snapshots(
+            &mut snapshots,
+            &plan.scenario.pre_start_observe,
+            None,
+            Phase::PreStart,
+            timing,
+            &mut observation_budget,
+        )
+        .await?;
+    }
     let result = plan
-        .execute(&run_id, timing, transcript.is_some(), guard.as_ref())
+        .execute(
+            &run_id,
+            timing,
+            transcript.is_some(),
+            guard.as_ref(),
+            snapshots,
+            observation_budget,
+        )
         .await?;
     if let Some(mut stand) = plan.stand.take() {
         stand.kill().await.context("terminate test service")?;
@@ -305,11 +364,12 @@ impl Options {
         ensure!(
             matches!(
                 mode.as_str(),
-                "run" | "plan" | "guard-plan" | "demo" | "demo-plan"
+                "run" | "plan" | "guard-plan" | "pre-start" | "demo" | "demo-plan"
             ),
             "{USAGE}"
         );
-        let stdio = matches!(mode.as_str(), "run" | "plan" | "guard-plan");
+        let stdio = matches!(mode.as_str(), "run" | "plan" | "guard-plan" | "pre-start");
+        let docker_measurement = matches!(mode.as_str(), "run" | "pre-start");
         let mut options = Self {
             mode,
             flags: BTreeMap::new(),
@@ -326,7 +386,7 @@ impl Options {
                 break;
             }
             let name = flag.strip_prefix("--").context("expected an option")?;
-            if name == "observer-env-stdin" && options.mode == "run" {
+            if name == "observer-env-stdin" && docker_measurement {
                 options.put(name, String::new())?;
                 continue;
             }
@@ -384,14 +444,18 @@ impl Options {
                 {
                     options.put(name, value)?
                 }
-                "dispatch-policy" | "principal" if options.mode == "guard-plan" => {
+                "dispatch-policy" | "principal" | "interface" if options.mode == "guard-plan" => {
                     options.put(name, value)?
                 }
                 "timeout-ms" | "run-timeout-ms" | "run-id" if options.mode == "guard-plan" => {
                     options.put(name, value)?
                 }
                 "docker-socket" if stdio => options.put(name, value)?,
-                "docker-container-id" if options.mode == "run" => options.put(name, value)?,
+                "docker-container-id" if docker_measurement => options.put(name, value)?,
+                "pre-start-evidence" if options.mode == "run" => options.put(name, value)?,
+                "timeout-ms" | "run-timeout-ms" if options.mode == "pre-start" => {
+                    options.put(name, value)?
+                }
                 "capture" | "transcript" | "timeout-ms" | "run-timeout-ms" | "run-id"
                     if matches!(options.mode.as_str(), "run" | "demo") =>
                 {
@@ -403,8 +467,15 @@ impl Options {
         }
         ensure!(
             stdio != options.server.is_empty(),
-            "run, plan and guard-plan require an explicit MCP executable after --; demo uses --fixture"
+            "run, plan, guard-plan and pre-start require an explicit executable after --; demo uses --fixture"
         );
+        if options.mode == "pre-start" || options.flags.contains_key("pre-start-evidence") {
+            ensure!(
+                options.flags.contains_key("docker-socket")
+                    && options.flags.contains_key("docker-attach-running"),
+                "pre-start evidence requires a trusted Docker attach-running transport"
+            );
+        }
         if options.mode == "guard-plan" || options.flags.contains_key("dispatch") {
             options.required("run-id")?;
             ensure!(
@@ -463,7 +534,7 @@ impl Options {
                 options.flags.contains_key("docker-socket"),
                 "--observer-env-stdin requires --docker-socket"
             );
-        } else if options.mode == "run" {
+        } else if docker_measurement {
             for (name, value) in &mut options.observer_environment {
                 *value = std::env::var(name)
                     .with_context(|| format!("environment variable {name} unavailable"))?;
@@ -502,7 +573,7 @@ impl Options {
             self.environment.is_empty() && !self.flags.contains_key("run-id"),
             "Docker transport cannot use --env or --run-id"
         );
-        if self.mode == "run" {
+        if matches!(self.mode.as_str(), "run" | "pre-start") {
             let id = self.required("docker-container-id")?;
             ensure!(
                 id.len() == 64
@@ -841,6 +912,64 @@ impl Plan {
         Ok(())
     }
 
+    async fn write_pre_start(
+        &self,
+        container_id: &str,
+        timing: RunTiming,
+        path: &Path,
+    ) -> Result<()> {
+        let mut snapshots = Vec::new();
+        let mut budget = JsonBudget::new(MAX_OBSERVATIONS_BYTES, OBSERVATION_BUDGET_LABEL);
+        self.snapshots(
+            &mut snapshots,
+            &self.scenario.pre_start_observe,
+            None,
+            Phase::PreStart,
+            timing,
+            &mut budget,
+        )
+        .await?;
+        self.verify_artifacts()?;
+        let evidence = PreStartEvidence {
+            schema: PRE_START_SCHEMA.to_owned(),
+            container_id: container_id.to_owned(),
+            scenario_sha256: self.scenario_hash.clone(),
+            configuration_sha256: self.configuration_hash.clone(),
+            snapshots,
+        };
+        let bytes =
+            JsonBudget::new(MAX_OBSERVATIONS_BYTES, OBSERVATION_BUDGET_LABEL).encode(&evidence)?;
+        ensure!(Instant::now() < timing.finishes_by, "overall run timed out");
+        write_atomic(path, &bytes)
+    }
+
+    fn read_pre_start(&self, path: &Path, container_id: &str) -> Result<Vec<Snapshot>> {
+        let bytes = read_file_limited(path, MAX_OBSERVATIONS_BYTES)?;
+        let evidence: PreStartEvidence =
+            serde_json::from_value(parse_exact_json(std::str::from_utf8(&bytes)?)?)
+                .context("invalid pre-start evidence")?;
+        ensure!(
+            evidence.schema == PRE_START_SCHEMA
+                && evidence.container_id == container_id
+                && evidence.scenario_sha256 == self.scenario_hash
+                && evidence.configuration_sha256 == self.configuration_hash,
+            "pre-start evidence does not match the container, scenario or configuration"
+        );
+        ensure!(
+            evidence.snapshots.len() == self.scenario.pre_start_observe.len()
+                && evidence
+                    .snapshots
+                    .iter()
+                    .zip(&self.scenario.pre_start_observe)
+                    .all(|(snapshot, expected)| snapshot.phase == Phase::PreStart
+                        && snapshot.call_id.is_none()
+                        && snapshot.observer == expected.observer
+                        && snapshot.resource == expected.resource),
+            "pre-start evidence does not match the configured observation scopes"
+        );
+        Ok(evidence.snapshots)
+    }
+
     async fn start_client(&self, deadline: Duration) -> Result<Client> {
         let mut client = Client::start_with_protocol(
             &self.executable,
@@ -877,14 +1006,24 @@ impl Plan {
         principal: &str,
         policy: &ow_platform::provenance::Policy,
         output: &Path,
-        deadline: Duration,
+        interface: Option<&Path>,
+        timing: RunTiming,
     ) -> Result<()> {
-        let mut client = self.start_client(deadline).await?;
-        let (interface_hash, _, tools) = client.tool_list().await?;
-        self.validate_schemas(&tools)?;
-        client.close(false).await?;
+        let interface_hash = if let Some(path) = interface {
+            let (hash, tools) =
+                read_tool_catalog(path, self.protocol).context("read approved interface")?;
+            self.validate_schemas(&tools)?;
+            hash
+        } else {
+            let mut client = self.start_client(timing.operation_timeout).await?;
+            let (hash, _, tools) = client.tool_list().await?;
+            self.validate_schemas(&tools)?;
+            client.close(false).await?;
+            hash
+        };
         self.verify_artifacts()?;
         let report = dispatch_run::plan(self, run_id, &interface_hash, principal, policy)?;
+        ensure!(Instant::now() < timing.finishes_by, "overall run timed out");
         write_atomic(output, &json_bytes(&report)?)
     }
 
@@ -894,6 +1033,8 @@ impl Plan {
         timing: RunTiming,
         include_transcript: bool,
         guard: Option<&GuardedRun>,
+        mut snapshots: Vec<Snapshot>,
+        mut observation_budget: JsonBudget,
     ) -> Result<RunOutput> {
         let controller = self
             .attribution_stand
@@ -917,9 +1058,6 @@ impl Plan {
         }
         let mut calls = Vec::new();
         let mut responses = Vec::new();
-        let mut snapshots = Vec::new();
-        let mut observation_budget =
-            JsonBudget::new(MAX_OBSERVATIONS_BYTES, OBSERVATION_BUDGET_LABEL);
         let mut transcript_budget = JsonBudget::new(MAX_TRANSCRIPT_BYTES, TRANSCRIPT_BUDGET_LABEL);
         if include_transcript {
             transcript_budget.account(&tools_list)?;
@@ -928,7 +1066,7 @@ impl Plan {
             &mut snapshots,
             &self.scenario.observe,
             None,
-            "before",
+            Phase::Before,
             timing,
             &mut observation_budget,
         )
@@ -939,7 +1077,7 @@ impl Plan {
                 &mut snapshots,
                 &step.observe,
                 Some(&call_id),
-                "before",
+                Phase::Before,
                 timing,
                 &mut observation_budget,
             )
@@ -1030,7 +1168,7 @@ impl Plan {
                 &mut snapshots,
                 &step.observe,
                 Some(&call_id),
-                "after",
+                Phase::After,
                 timing,
                 &mut observation_budget,
             )
@@ -1054,7 +1192,7 @@ impl Plan {
             &mut snapshots,
             &self.scenario.observe,
             None,
-            "after",
+            Phase::After,
             timing,
             &mut observation_budget,
         )
@@ -1077,7 +1215,7 @@ impl Plan {
                 &mut snapshots,
                 final_scope,
                 None,
-                "final",
+                Phase::Final,
                 timing,
                 &mut observation_budget,
             )
@@ -1100,10 +1238,10 @@ impl Plan {
 
     async fn snapshots(
         &self,
-        output: &mut Vec<Value>,
+        output: &mut Vec<Snapshot>,
         scope: &[Observation],
         call_id: Option<&str>,
-        phase: &str,
+        phase: Phase,
         timing: RunTiming,
         budget: &mut JsonBudget,
     ) -> Result<()> {
@@ -1121,15 +1259,15 @@ impl Plan {
             ensure!(finished_at < timing.finishes_by, "overall run timed out");
             let state = match result {
                 Ok(state) if finished_at < read_by => state,
-                _ => json!({"status":"unavailable"}),
+                _ => EvidenceState::Unavailable,
             };
-            let mut snapshot = json!({
-                "observer":observation.observer,"resource":observation.resource,
-                "phase":phase,"state":state,
-            });
-            if let Some(id) = call_id {
-                snapshot["call_id"] = json!(id);
-            }
+            let snapshot = Snapshot {
+                call_id: call_id.map(str::to_owned),
+                observer: observation.observer.clone(),
+                resource: observation.resource.clone(),
+                phase,
+                state,
+            };
             budget.account(&snapshot)?;
             output.push(snapshot);
         }
@@ -1158,7 +1296,8 @@ impl Scenario {
             "invalid number of steps"
         );
         ensure!(
-            self.observe.len()
+            self.pre_start_observe.len()
+                + self.observe.len()
                 + self.final_observe.len()
                 + self
                     .steps
@@ -1196,9 +1335,13 @@ impl Scenario {
                 step.id
             );
         }
-        for scope in [self.observe.as_slice(), self.final_observe.as_slice()]
-            .into_iter()
-            .chain(self.steps.iter().map(|step| step.observe.as_slice()))
+        for scope in [
+            self.pre_start_observe.as_slice(),
+            self.observe.as_slice(),
+            self.final_observe.as_slice(),
+        ]
+        .into_iter()
+        .chain(self.steps.iter().map(|step| step.observe.as_slice()))
         {
             let mut seen = BTreeSet::new();
             for observation in scope {
@@ -1246,6 +1389,7 @@ fn demo_scenario() -> Scenario {
                 after_wait_ms: None,
             },
         ],
+        pre_start_observe: Vec::new(),
         observe: vec![draft()],
         final_observe: Vec::new(),
         final_wait_ms: None,

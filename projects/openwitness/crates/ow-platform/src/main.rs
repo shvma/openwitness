@@ -148,6 +148,11 @@ enum Operation {
         #[arg(long)]
         catalog: PathBuf,
     },
+    /// Print the fingerprint of a server-defaulted Kubernetes Pod spec.
+    KubernetesPodProfile {
+        #[arg(long)]
+        pod: PathBuf,
+    },
     /// Compare the outcome of two visits to the same interface and scenario.
     Compare {
         #[arg(long)]
@@ -441,6 +446,13 @@ fn run(command: Operation) -> Result<u8> {
         }
         Operation::CatalogFingerprint { catalog } => {
             println!("{}", gate::catalog_fingerprint(&catalog)?);
+            Ok(0)
+        }
+        Operation::KubernetesPodProfile { pod } => {
+            println!(
+                "{}",
+                ow_platform::kubernetes_pod_profile_sha256(&read_text(&pod)?)?
+            );
             Ok(0)
         }
         Operation::Compare {

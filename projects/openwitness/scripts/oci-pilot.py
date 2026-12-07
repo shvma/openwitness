@@ -237,23 +237,40 @@ class Controller:
         return runtime, read_json(checked)
 
     def measure(self, container_id, scratch):
+        deadline = time.monotonic() + 125
+
+        def remaining():
+            seconds = deadline - time.monotonic()
+            require(seconds > 0, "OCI measurement deadline expired")
+            return seconds
+
         options = self.options
         observer_env = {name: os.environ[name] for name in options.observer_env}
         observer_env.update(dict(zip(OBSERVER_ENV, (container_id, str(self.docker), str(self.socket)))))
         if self.network is not None:
             observer_env.update(self.network.observer_environment())
-        self.engine("container", "start", container_id, capture=True)
+        observer_input = json.dumps(observer_env).encode("utf-8")
+        harness_args = [
+            *self.harness_args(), "--observer-env-stdin", "--docker-container-id", container_id,
+        ]
+        pre_start = scratch / "pre-start.json"
+        run_command([
+            self.harness, "pre-start", *harness_args,
+            "--output", pre_start, "--", self.docker,
+        ], timeout=remaining(), input_data=observer_input)
+        _, before = self.checked_inspect(container_id, scratch, "measure-pre-start")
+        require(before["status"] == "created", "measurement container started before the baseline was collected")
+        self.engine("container", "start", container_id, capture=True, timeout=remaining())
         _, running = self.checked_inspect(container_id, scratch, "measure-running")
         require(running["status"] == "running", "measurement container did not remain running for attachment")
         run_command([
-            self.harness, "run", *self.harness_args(),
-            "--observer-env-stdin",
-            "--docker-container-id", container_id,
+            self.harness, "run", *harness_args,
+            "--pre-start-evidence", pre_start,
             "--output", self.output / "observations.json",
             "--capture", self.output / "capture.json", "--", self.docker,
-        ], timeout=125, input_data=json.dumps(observer_env).encode("utf-8"))
+        ], timeout=remaining(), input_data=observer_input)
         require(
-            self.engine("container", "wait", container_id, capture=True).strip() == b"0",
+            self.engine("container", "wait", container_id, capture=True, timeout=remaining()).strip() == b"0",
             "measurement container did not exit with status zero",
         )
         runtime, after = self.checked_inspect(container_id, scratch, "after")
@@ -261,6 +278,7 @@ class Controller:
             after["status"] == "exited" and after["started_at"] == running["started_at"],
             "measurement ended in a different container invocation",
         )
+        remaining()
         return runtime, after
 
     def issue(self, runtime):
@@ -274,10 +292,11 @@ class Controller:
             "--output", self.output / "attestation.json",
         )
 
-    def admit(self, runtime, decision):
+    def admit(self, runtime, decision, started_at=None):
         options = self.options
+        invocation = ("--running-started-at", started_at) if started_at is not None else ()
         return self.oci(
-            "admit", *runtime,
+            "admit", *runtime, *invocation,
             "--contract", options.contract, "--subject", options.subject,
             "--attestation", options.attestation, "--policy", options.policy,
             "--requirements", options.requirements, "--output", decision, codes=(0, 3, 4),
@@ -396,8 +415,12 @@ class Controller:
                 raise WatchViolation("workload_restarted", "the watched workload restarted")
             if check_workload_exit(state):
                 return False
-            _, current = self.checked_inspect(container_id, scratch, "watch", inspection=raw)
+            runtime, current = self.checked_inspect(container_id, scratch, "watch", inspection=raw)
             require(current["running"] and current["started_at"] == started_at, "watched workload is no longer running")
+            if getattr(self.options, "watch_admission", False):
+                status = self.admit(runtime, scratch / "watch-decision.json", started_at)
+                if status != 0:
+                    raise WatchViolation("admission_rejected", "admission no longer allows the watched invocation")
             self.command_timeout()
             return True
         finally:
@@ -727,6 +750,7 @@ def launch_options(parser):
     parser.add_argument("--attestation", type=Path, required=True)
     parser.add_argument("--keep-running", action="store_true")
     parser.add_argument("--watch", action="store_true", help="retain ownership and continuously audit a stateful workload")
+    parser.add_argument("--watch-admission", action="store_true", help="recheck current admission policy during each audit")
     parser.add_argument("--watch-interval-ms", type=int, default=1000)
     parser.add_argument("--watch-timeout-ms", type=int, default=10000)
     parser.add_argument("--recovery-dir", type=Path, help="private journal directory for watched launches")
@@ -847,6 +871,8 @@ def main():
             parser.error("watch interval must be 100–60000 ms and watch timeout must be 250–60000 ms")
     elif getattr(options, "recovery_dir", None) is not None:
         parser.error("--recovery-dir requires --watch")
+    if getattr(options, "watch_admission", False) and not options.watch:
+        parser.error("--watch-admission requires --watch")
     if options.action == "serve" and not 0 <= options.port <= 65535:
         parser.error("--port must be between 0 and 65535")
     return run_options(options)

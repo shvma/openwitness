@@ -8,7 +8,10 @@ use ow_admission::{
     INCIDENT_BUNDLE_PAYLOAD_TYPE, public_key_hex, record_verifying_key_hex, sign_record,
     verify_record,
 };
-use ow_core::interface::sha256_hex;
+use ow_core::{
+    effects::{Contract, Verdict, evaluate_effects},
+    interface::sha256_hex,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -64,7 +67,7 @@ pub struct Unmatched {
 
 /// The exporter's summary of a verified source journal. Source signature,
 /// observation content, and effect verification require the original evidence.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Projection {
     schema: String,
@@ -249,4 +252,29 @@ pub fn verify_file(
         exporter_public_key,
         require_observation,
     )
+}
+
+/// Recompute the public projection from independently pinned original materials.
+/// If observations are supplied, verify their bytes and call bindings before
+/// evaluating the consumer's effect contract.
+pub fn verify_sources(
+    projection: &Projection,
+    journal: &str,
+    checkpoint: &str,
+    checkpoint_sha256: &str,
+    policy: &Policy,
+    observations: Option<(&Contract, &str)>,
+) -> Result<Option<Verdict>> {
+    let source = provenance::verify(journal, checkpoint, checkpoint_sha256, policy)?;
+    let verdict = observations
+        .map(|(contract, raw)| {
+            let (observed, _) = crate::runtime::verify_observed_calls(&source, raw)?;
+            Ok::<_, anyhow::Error>(evaluate_effects(contract, &observed)?.verdict)
+        })
+        .transpose()?;
+    ensure!(
+        Projection::from_journal(source) == *projection,
+        "incident projection differs from the independently verified source journal"
+    );
+    Ok(verdict)
 }

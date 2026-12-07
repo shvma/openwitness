@@ -28,6 +28,7 @@ use hyper_util::{
 };
 use ow_admission::{
     DecisionStatus, Envelope, EnvelopeSignature, MAX_SIGNATURES, ReasonCode, Subject,
+    VerificationBudget,
 };
 use ow_core::interface::sha256_hex;
 use serde::{
@@ -43,10 +44,12 @@ use tokio::{
 
 pub use crate::release::{ReleasePolicy, unix_time};
 use crate::{
+    files::ReadBudget,
     kubernetes::{
-        DenialReason, KubernetesCatalog, KubernetesReleaseFile, MAX_REVIEW_BYTES, Review,
+        DenialReason, KubernetesCatalog, KubernetesEvidence, KubernetesRelease,
+        KubernetesReleaseFile, MAX_REVIEW_BYTES, Review,
     },
-    parse_json, read_text,
+    parse_json,
     suite::{MAX_SCENARIOS, SuitePolicy},
     validate_sha256,
 };
@@ -61,6 +64,9 @@ const MAX_HTTP_BUFFER: usize = 32 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IN_FLIGHT_BODY_BYTES: usize = 2 * MAX_REQUEST_BYTES;
+const MAX_CATALOG_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CATALOG_SOURCE_FILES: usize = 1536;
+const MAX_CATALOG_SUBJECTS: usize = 256;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -315,9 +321,16 @@ fn pinned_catalog(path: &Path, expected: Option<&str>) -> Result<CatalogSnapshot
 }
 
 fn read_catalog(path: &Path) -> Result<CatalogSnapshot> {
+    read_catalog_with_budget(
+        path,
+        &mut ReadBudget::new(MAX_CATALOG_SOURCE_BYTES, MAX_CATALOG_SOURCE_FILES),
+    )
+}
+
+fn read_catalog_with_budget(path: &Path, budget: &mut ReadBudget) -> Result<CatalogSnapshot> {
     // Resolve a versioned catalog directory once before opening its relative files.
     let path = path.canonicalize().context("resolve admission catalog")?;
-    let catalog: Catalog = parse_json(&read_text(&path)?)?;
+    let catalog: Catalog = parse_json(&budget.read_text(&path)?)?;
     ensure!(
         catalog.schema == CATALOG_SCHEMA,
         "invalid admission catalog schema"
@@ -325,6 +338,10 @@ fn read_catalog(path: &Path) -> Result<CatalogSnapshot> {
     ensure!(
         !catalog.subjects.is_empty(),
         "admission catalog has no subjects"
+    );
+    ensure!(
+        catalog.subjects.len() <= MAX_CATALOG_SUBJECTS,
+        "too many admission catalog subjects"
     );
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut policies = BTreeMap::new();
@@ -336,14 +353,15 @@ fn read_catalog(path: &Path) -> Result<CatalogSnapshot> {
             "repeated subject name in admission catalog"
         );
         let policy = match &subject {
-            ConfiguredSubject::Single(subject) => ReleasePolicy::load(
-                &parent.join(&subject.contract),
-                &parent.join(&subject.policy),
-                &parent.join(&subject.requirements),
+            ConfiguredSubject::Single(subject) => ReleasePolicy::from_contents(
+                &budget.read_text(&parent.join(&subject.contract))?,
+                &budget.read_text(&parent.join(&subject.policy))?,
+                &budget.read_text(&parent.join(&subject.requirements))?,
             )
             .map(|policy| SubjectPolicy::Single(Box::new(policy))),
             ConfiguredSubject::Suite(subject) => {
-                SuitePolicy::load(&parent.join(&subject.suite)).map(SubjectPolicy::Suite)
+                SuitePolicy::load_with_budget(&parent.join(&subject.suite), Some(budget))
+                    .map(SubjectPolicy::Suite)
             }
         }
         .with_context(|| format!("load policy for {name}"))?;
@@ -359,15 +377,17 @@ fn read_catalog(path: &Path) -> Result<CatalogSnapshot> {
             (name, revision)
         })
         .collect();
-    let kubernetes = KubernetesCatalog::load(parent, catalog.kubernetes_releases)?;
+    let kubernetes = KubernetesCatalog::load(parent, catalog.kubernetes_releases, budget)?;
     for release in kubernetes.releases() {
-        ensure!(
-            matches!(
-                policies.get(&release.subject),
-                Some(SubjectPolicy::Single(_))
+        match (policies.get(&release.subject), &release.evidence) {
+            (Some(SubjectPolicy::Single(_)), KubernetesEvidence::Single(_)) => {}
+            (Some(SubjectPolicy::Suite(policy)), KubernetesEvidence::Suite(attestations)) => {
+                policy.validate_attestations(attestations)?;
+            }
+            _ => anyhow::bail!(
+                "Kubernetes release evidence does not match a configured subject policy"
             ),
-            "Kubernetes release requires a configured single-scenario subject"
-        );
+        }
     }
     let serialized = match kubernetes.revision()? {
         Some(kubernetes_revision) => {
@@ -614,37 +634,16 @@ async fn handle_kubernetes(State(state): State<Arc<GateState>>, request: Request
         let Ok(now) = unix_time() else {
             return error(StatusCode::INTERNAL_SERVER_ERROR, "clock unavailable");
         };
-        let mut budget = ow_admission::VerificationBudget::default();
+        let mut budget = VerificationBudget::default();
         let result = review
             .pod()
             .map_err(|_| DenialReason::InvalidPodProfile)
             .and_then(|pod| {
                 snapshot.kubernetes.verify(&pod, |release| {
-                    let Some(SubjectPolicy::Single(policy)) =
-                        snapshot.policies.get(&release.subject)
-                    else {
+                    let Some(policy) = snapshot.policies.get(&release.subject) else {
                         return Err(DenialReason::EvidenceRejected);
                     };
-                    let decision = policy
-                        .decide_isolated_oci_with_budget(
-                            release.subject.clone(),
-                            &release.image,
-                            &release.attestation,
-                            now,
-                            &mut budget,
-                        )
-                        .map_err(|_| DenialReason::EvidenceRejected)?;
-                    if decision.status == DecisionStatus::Allow {
-                        Ok(())
-                    } else if decision
-                        .reasons
-                        .iter()
-                        .any(|reason| reason.code == ReasonCode::VerificationBudgetExceeded)
-                    {
-                        Err(DenialReason::VerificationBudgetExceeded)
-                    } else {
-                        Err(DenialReason::EvidenceRejected)
-                    }
+                    decide_kubernetes_release(policy, release, now, &mut budget)
                 })
             });
         if !state.still_active(&snapshot) {
@@ -655,6 +654,61 @@ async fn handle_kubernetes(State(state): State<Arc<GateState>>, request: Request
     })
     .await
     .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "admission worker failed"))
+}
+
+fn decide_kubernetes_release(
+    policy: &SubjectPolicy,
+    release: &KubernetesRelease,
+    now: u64,
+    budget: &mut VerificationBudget,
+) -> Result<(), DenialReason> {
+    let (status, budget_exhausted) = match (policy, &release.evidence) {
+        (SubjectPolicy::Single(policy), KubernetesEvidence::Single(envelope)) => {
+            let decision = policy
+                .decide_isolated_oci_with_budget(
+                    release.subject.clone(),
+                    &release.image,
+                    Some(envelope),
+                    now,
+                    budget,
+                )
+                .map_err(|_| DenialReason::EvidenceRejected)?;
+            (
+                decision.status,
+                decision
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.code == ReasonCode::VerificationBudgetExceeded),
+            )
+        }
+        (SubjectPolicy::Suite(policy), KubernetesEvidence::Suite(attestations)) => {
+            let decision = policy
+                .decide_isolated_oci_with_budget(
+                    release.subject.clone(),
+                    &release.image,
+                    attestations,
+                    now,
+                    budget,
+                )
+                .map_err(|_| DenialReason::EvidenceRejected)?;
+            (
+                decision.status,
+                decision
+                    .scenarios
+                    .values()
+                    .flat_map(|scenario| &scenario.reasons)
+                    .any(|reason| reason.code == ReasonCode::VerificationBudgetExceeded),
+            )
+        }
+        _ => return Err(DenialReason::EvidenceRejected),
+    };
+    if status == DecisionStatus::Allow {
+        Ok(())
+    } else if budget_exhausted {
+        Err(DenialReason::VerificationBudgetExceeded)
+    } else {
+        Err(DenialReason::EvidenceRejected)
+    }
 }
 
 pub fn serve(
@@ -772,6 +826,59 @@ mod tests {
     use axum::body::Body;
     use serde_json::Value;
     use std::fs;
+
+    #[test]
+    fn catalog_budget_counts_nested_policies_and_shared_references() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let contract = include_str!("../../../examples/draft/effect-contract.json");
+        let (_, public_key) = ow_admission::generate_keypair()?;
+        let policy = json!({
+            "schema": "openwitness.trust-policy/v1",
+            "trusted_issuers": {"fixture": public_key},
+            "required_checks": ["draft.private"],
+            "max_age_seconds": 60,
+        })
+        .to_string();
+        let requirements = json!({
+            "schema": "openwitness.requirements/v1",
+            "scenario_sha256": "1".repeat(64),
+            "configuration_sha256": "2".repeat(64),
+        })
+        .to_string();
+        let suite = json!({
+            "schema": "openwitness.suite/v1",
+            "scenarios": [{"id": "draft", "contract": "contract", "policy": "policy",
+                           "requirements": "requirements"}],
+        })
+        .to_string();
+        let catalog = json!({
+            "schema": "openwitness.gate/v1",
+            "subjects": [
+                {"name": "example/direct", "contract": "contract", "policy": "policy",
+                 "requirements": "requirements"},
+                {"name": "example/suite", "suite": "suite"},
+            ],
+        })
+        .to_string();
+        for (name, body) in [
+            ("contract", contract),
+            ("policy", policy.as_str()),
+            ("requirements", requirements.as_str()),
+            ("suite", suite.as_str()),
+            ("catalog", catalog.as_str()),
+        ] {
+            fs::write(root.join(name), body)?;
+        }
+        let bytes =
+            catalog.len() + suite.len() + 2 * (contract.len() + policy.len() + requirements.len());
+        let path = root.join("catalog");
+        let exact = read_catalog_with_budget(&path, &mut ReadBudget::new(bytes, 8))?;
+        assert_eq!(exact.fingerprint, read_catalog(&path)?.fingerprint);
+        assert!(read_catalog_with_budget(&path, &mut ReadBudget::new(bytes - 1, 8)).is_err());
+        assert!(read_catalog_with_budget(&path, &mut ReadBudget::new(bytes, 7)).is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn kubernetes_admission_reports_stable_denial_reasons() -> Result<()> {
@@ -1075,7 +1182,7 @@ mod tests {
         )?;
         let state = Arc::new(GateState::new(CatalogSnapshot {
             policies: BTreeMap::from([("present".into(), SubjectPolicy::Single(Box::new(active)))]),
-            kubernetes: KubernetesCatalog::load(Path::new("."), Vec::new())?,
+            kubernetes: KubernetesCatalog::default(),
             fingerprint: HeaderValue::from_str(&pin)?,
             pinned_source: None,
         }));

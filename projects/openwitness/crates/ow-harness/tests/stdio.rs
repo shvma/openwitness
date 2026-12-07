@@ -353,8 +353,121 @@ fn plan_and_run_bind_the_same_scenario_configuration_and_readback() {
 }
 
 #[test]
+fn guarded_planning_uses_an_approved_catalog_without_starting_the_peer() {
+    let case = TestCase::new("happy", "normal");
+    let launch_marker = case.root.join("peer-launched");
+    write_executable(
+        &case.peer,
+        &format!(
+            "from pathlib import Path\nPath('peer-launched').touch()\n{}",
+            include_str!("fixtures/stdio_peer.py")
+        ),
+    );
+    assert_success(case.run());
+    fs::remove_file(&launch_marker).unwrap();
+    let transcript = case.json("transcript.json");
+    let catalog = case.root.join("tools-list.json");
+    fs::write(
+        &catalog,
+        serde_json::to_vec(&transcript["tools_list"]).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        case.root.join("policy.json"),
+        serde_json::to_vec(&json!({
+            "schema": "openwitness.provenance-policy/v1",
+            "issuers": {"fixture-checkpoint": {
+                "role": "checkpoint",
+                "public_key": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+            }}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let plan = |output: &Path, interface: Option<&str>| {
+        let mut flags = vec![
+            "--run-id",
+            "fixture-guarded-run",
+            "--principal",
+            "fixture/initiator",
+            "--dispatch-policy",
+            "policy.json",
+        ];
+        if let Some(interface) = interface {
+            flags.extend(["--interface", interface]);
+        }
+        case.command_with("guard-plan", output, &flags)
+            .output()
+            .unwrap()
+    };
+    let offline = Some("tools-list.json");
+    assert_success(plan(&case.root.join("approved-plan.json"), offline));
+    assert!(!launch_marker.exists());
+    assert_eq!(
+        case.json("approved-plan.json")["scopes"][0]["interface_sha256"],
+        transcript["interface_sha256"]
+    );
+
+    let rejected = plan(&catalog, offline);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("overwrite an input file"));
+    assert!(!launch_marker.exists());
+    assert_eq!(case.json("tools-list.json"), transcript["tools_list"]);
+
+    let incomplete = [
+        json!([]),
+        json!([transcript["tools_list"][0]]),
+        json!([transcript["tools_list"][1], transcript["tools_list"][1]]),
+    ];
+    let invalid_input = case.root.join("incomplete-tools.json");
+    let invalid_output = case.root.join("incomplete-plan.json");
+    for catalog in incomplete {
+        fs::write(&invalid_input, serde_json::to_vec(&catalog).unwrap()).unwrap();
+        let rejected = plan(&invalid_output, Some("incomplete-tools.json"));
+        assert!(!rejected.status.success());
+        assert!(!invalid_output.exists());
+        assert!(!launch_marker.exists());
+    }
+
+    let _peer = ACTIVE_PEER.lock().unwrap();
+    assert_success(plan(&case.root.join("live-plan.json"), None));
+    assert!(launch_marker.is_file());
+    assert_eq!(case.json("live-plan.json"), case.json("approved-plan.json"));
+}
+
+#[test]
+fn stdio_observes_pre_start_before_entering_the_peer_process() {
+    let case = TestCase::new("happy", "normal");
+    write_executable(
+        &case.peer,
+        &format!(
+            "from pathlib import Path\nPath('peer-entered').touch()\n{}",
+            include_str!("fixtures/stdio_peer.py")
+        ),
+    );
+    write_executable(
+        &case.observer,
+        r#"
+import json
+from pathlib import Path
+print(json.dumps({"peer_entered": Path("peer-entered").is_file()}))
+"#,
+    );
+    case.edit_scenario(|scenario| scenario["pre_start_observe"] = scenario["observe"].clone());
+    assert_success(case.run());
+    let document = case.json("observations.json");
+    let snapshots = document["snapshots"].as_array().unwrap();
+    assert_eq!(snapshots[0]["phase"], "pre_start");
+    assert!(snapshots[0].get("call_id").is_none());
+    assert_eq!(snapshots[0]["state"]["value"]["peer_entered"], false);
+    assert_eq!(snapshots[1]["phase"], "before");
+    assert_eq!(snapshots[1]["state"]["value"]["peer_entered"], true);
+}
+
+#[test]
 fn docker_transport_binds_container_ids_and_keeps_the_plan_stable() {
     let case = TestCase::new("happy", "normal");
+    case.edit_scenario(|scenario| scenario["pre_start_observe"] = scenario["observe"].clone());
     let launcher = case.root.join("docker-stub");
     let socket = "/openwitness-test/docker.sock";
     write_executable(
@@ -452,6 +565,10 @@ os.execv(peer, [peer, "draft.state", "happy", "literal argument with spaces"])
         let capture = case.json("capture.json");
         assert_eq!(capture["run_id"], id);
         assert_eq!(case.json("observations.json")["run_id"], id);
+        assert_eq!(
+            case.json("observations.json")["snapshots"][0]["phase"],
+            "before"
+        );
         let expected = if use_stdin {
             &attach_requirements
         } else {
@@ -472,6 +589,68 @@ os.execv(peer, [peer, "draft.state", "happy", "literal argument with spaces"])
     assert_ne!(
         requirements["configuration_sha256"],
         case.json("launcher-changed.json")["configuration_sha256"]
+    );
+}
+
+#[test]
+fn docker_attach_uses_pre_start_from_the_same_container_and_scenario() {
+    let case = TestCase::new("happy", "normal");
+    case.edit_scenario(|scenario| scenario["pre_start_observe"] = scenario["observe"].clone());
+    let launcher = case.root.join("docker-stub");
+    write_executable(
+        &launcher,
+        r#"
+import os
+from pathlib import Path
+assert Path("pre-start.json").is_file()
+Path("launcher-invoked").touch()
+os.environ["OW_TEST_TOOL"] = "tool-only"
+peer = str(Path.cwd() / "stdio-peer.py")
+os.execv(peer, [peer, "draft.state", "happy", "literal argument with spaces"])
+"#,
+    );
+    let id = "a".repeat(64);
+    let other_id = "b".repeat(64);
+    let flags = [
+        "--docker-socket",
+        "/openwitness-test/docker.sock",
+        "--docker-attach-running",
+        "--docker-container-id",
+    ];
+    let launch = |operation: &str, container: &str, output: &str, extra: &[&str]| {
+        case.docker_command(operation, &flags)
+            .args([container, "--output", output])
+            .args(extra)
+            .env("OW_TEST_OBSERVER", "reader-only")
+            .arg("--")
+            .arg(&launcher)
+            .output()
+            .unwrap()
+    };
+    let _peer = ACTIVE_PEER.lock().unwrap();
+    assert_success(launch("pre-start", &id, "pre-start.json", &[]));
+    let prepared = case.json("pre-start.json");
+    assert_eq!(prepared["snapshots"][0]["phase"], "pre_start");
+    assert!(!case.root.join("launcher-invoked").exists());
+    let options = ["--pre-start-evidence", "pre-start.json"];
+    let rejected = launch("run", &other_id, "observations.json", &options);
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("pre-start evidence does not match")
+    );
+    assert!(!case.root.join("launcher-invoked").exists());
+    case.assert_no_evidence();
+
+    assert_success(launch("run", &id, "observations.json", &options));
+    let document = case.json("observations.json");
+    assert_eq!(document["snapshots"][0], prepared["snapshots"][0]);
+    assert_eq!(document["snapshots"][1]["phase"], "before");
+    assert!(case.root.join("launcher-invoked").is_file());
+
+    assert_success(launch("run", &id, "without-baseline.json", &[]));
+    assert_eq!(
+        case.json("without-baseline.json")["snapshots"][0]["phase"],
+        "before"
     );
 }
 

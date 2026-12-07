@@ -246,6 +246,86 @@ fn terminal_unchanged_requires_before_and_a_single_available_final_snapshot() {
 }
 
 #[test]
+fn unchanged_can_require_a_single_available_pre_start_baseline() {
+    let contract = contract(json!([{
+        "id": "preserved", "observer": "acl-reader", "resource": "draft",
+        "pointer": "/acl/visibility", "op": "unchanged",
+        "before_phase": "pre_start", "after_phase": "final"
+    }]));
+    let baseline = run_visibility(Phase::PreStart, "private");
+    let before = run_visibility(Phase::Before, "private");
+    let final_state = run_visibility(Phase::Final, "private");
+    let changed = run_visibility(Phase::Final, "test-group");
+    let mut unavailable = baseline.clone();
+    unavailable["state"] = json!({"status": "unavailable"});
+
+    for (snapshots, verdict, reason) in [
+        (
+            json!([baseline, before, final_state]),
+            Verdict::Consistent,
+            CheckReason::ConditionMet,
+        ),
+        (
+            json!([baseline, before, changed]),
+            Verdict::Drift,
+            CheckReason::ConditionViolated,
+        ),
+        (
+            json!([before, final_state]),
+            Verdict::Uncheckable,
+            CheckReason::SnapshotMissing,
+        ),
+        (
+            json!([unavailable, final_state]),
+            Verdict::Uncheckable,
+            CheckReason::SnapshotUnavailable,
+        ),
+        (
+            json!([baseline, baseline, final_state]),
+            Verdict::Uncheckable,
+            CheckReason::SnapshotAmbiguous,
+        ),
+    ] {
+        let report = evaluate(&contract, &observations(snapshots)).unwrap();
+        assert_eq!(report.verdict, verdict);
+        assert_eq!(report.checks[0].reason, reason);
+        assert_eq!(report.checks[0].before_phase, Some(Phase::PreStart));
+        let encoded = serde_json::to_value(&report).unwrap();
+        assert_eq!(encoded["checks"][0]["before_phase"], "pre_start");
+        assert_eq!(serde_json::from_value::<Report>(encoded).unwrap(), report);
+    }
+}
+
+#[test]
+fn validates_baseline_selectors_and_pre_start_scope() {
+    let mut raw = serde_json::to_value(visibility_contract()).unwrap();
+    raw["checks"][0]["before_phase"] = json!("before");
+    assert!(Contract::parse(&raw.to_string()).is_err());
+    raw["checks"][0]["op"] = json!("unchanged");
+    raw["checks"][0].as_object_mut().unwrap().remove("expected");
+    assert!(Contract::parse(&raw.to_string()).is_ok());
+
+    raw["checks"][0]["before_phase"] = json!("pre_start");
+    assert!(Contract::parse(&raw.to_string()).is_err());
+    raw["checks"][0].as_object_mut().unwrap().remove("step");
+    assert!(Contract::parse(&raw.to_string()).is_ok());
+    raw["checks"][0]["after_phase"] = json!("pre_start");
+    assert!(Contract::parse(&raw.to_string()).is_err());
+    raw["checks"][0]["after_phase"] = json!("after");
+
+    for invalid in [json!("after"), json!("final"), Value::Null] {
+        raw["checks"][0]["before_phase"] = invalid;
+        assert!(Contract::parse(&raw.to_string()).is_err());
+    }
+
+    let mut capture = observations(json!([visibility_after("private")]));
+    capture.snapshots[0].phase = Phase::PreStart;
+    assert!(capture.validate().is_err());
+    capture.snapshots[0].call_id = None;
+    assert!(capture.validate().is_ok());
+}
+
+#[test]
 fn rejects_invalid_terminal_phase_and_call_scoped_final_snapshots() {
     let mut raw = serde_json::to_value(visibility_contract()).unwrap();
     for invalid in [json!("final"), json!("before"), Value::Null, json!("typo")] {

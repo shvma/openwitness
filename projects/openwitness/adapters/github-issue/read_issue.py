@@ -16,9 +16,9 @@ TIMEOUT_SECONDS = 7
 MAX_RESPONSE_BYTES = 1_048_576
 RESOURCE = re.compile(
     r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)/([A-Za-z0-9._-]{1,100})"
-    r"#([1-9][0-9]{0,18})(?:@([1-9][0-9]{0,18}))?"
+    r"#([1-9][0-9]{0,18})(?:@([1-9][0-9]{0,18})(?::([1-9][0-9]{0,18}):([1-9][0-9]{0,18}))?)?"
 )
-RESOURCE_FORMAT = "OWNER/REPO#NUMBER[@ISSUE_ID]"
+RESOURCE_FORMAT = "OWNER/REPO#NUMBER[@ISSUE_ID[:REPOSITORY_ID:OWNER_ID]]"
 BEARER_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
 
 
@@ -30,10 +30,11 @@ def request_target(resource):
     match = RESOURCE.fullmatch(resource)
     if match is None:
         raise ObservationError(f"invalid resource, expected {RESOURCE_FORMAT}")
-    owner, repo, number, issue_id = match.groups()
+    owner, repo, number, issue_id, repository_id, owner_id = match.groups()
     if repo in {".", ".."} or repo.lower().endswith(".git"):
         raise ObservationError("invalid repository name")
-    return f"/repos/{owner}/{repo}", int(number), int(issue_id) if issue_id is not None else None
+    identity = (int(repository_id), int(owner_id)) if repository_id is not None else None
+    return f"/repos/{owner}/{repo}", int(number), int(issue_id) if issue_id is not None else None, identity
 
 
 def request_headers(token):
@@ -62,9 +63,9 @@ def invalid_constant(_):
     raise ValueError("invalid JSON constant")
 
 
-def issue_state(body, repository_path, number, issue_id=None):
+def decode_response(body):
     try:
-        document = json.loads(
+        return json.loads(
             body.decode("utf-8"),
             object_pairs_hook=unique_object,
             parse_constant=invalid_constant,
@@ -72,6 +73,29 @@ def issue_state(body, repository_path, number, issue_id=None):
     except (ValueError, RecursionError):
         raise ObservationError("invalid GitHub response JSON") from None
 
+
+def validate_repository(body, repository_path, identity):
+    document = decode_response(body)
+    if not isinstance(document, dict):
+        raise ObservationError("GitHub repository identity unavailable")
+    owner = document.get("owner")
+    full_name = document.get("full_name")
+    repository_id, owner_id = identity
+    if (
+        not isinstance(owner, dict)
+        or type(owner.get("id")) is not int
+        or owner["id"] != owner_id
+        or type(document.get("id")) is not int
+        or document["id"] != repository_id
+        or not isinstance(full_name, str)
+        or not full_name.isascii()
+        or full_name.lower() != repository_path.removeprefix("/repos/").lower()
+    ):
+        raise ObservationError("GitHub repository or owner differs from the pinned identity")
+
+
+def issue_state(body, repository_path, number, issue_id=None):
+    document = decode_response(body)
     if not isinstance(document, dict) or "pull_request" in document:
         raise ObservationError("GitHub response is not an issue")
     repository = document.get("repository_url")
@@ -100,7 +124,7 @@ def issue_state(body, repository_path, number, issue_id=None):
     return {"exists": True, "state": state, "labels": sorted(names)}
 
 
-def read_response_body(response):
+def read_response_body(response, resource_type):
     transfer_encoding = response.getheader("Transfer-Encoding", "").strip().lower()
     content_encoding = response.getheader("Content-Encoding", "").strip().lower()
     length = response.getheader("Content-Length")
@@ -116,29 +140,36 @@ def read_response_body(response):
             raise ObservationError("invalid GitHub response length")
         expected = int(length)
         if expected > MAX_RESPONSE_BYTES:
-            raise ObservationError("GitHub issue response exceeds the size limit")
+            raise ObservationError(f"GitHub {resource_type} response exceeds the size limit")
 
     body = response.read(MAX_RESPONSE_BYTES + 1)
     if len(body) > MAX_RESPONSE_BYTES:
-        raise ObservationError("GitHub issue response exceeds the size limit")
+        raise ObservationError(f"GitHub {resource_type} response exceeds the size limit")
     if expected is not None and len(body) != expected:
         # A bounded http.client read can return a valid JSON prefix at premature EOF.
-        raise ObservationError("incomplete GitHub issue response")
+        raise ObservationError(f"incomplete GitHub {resource_type} response")
     return body
 
 
+def get(connection, path, headers, resource_type):
+    connection.request("GET", path, headers=headers)
+    with closing(connection.getresponse()) as response:
+        if response.status != 200:
+            raise ObservationError(f"GitHub {resource_type} unavailable (HTTP {response.status})")
+        return read_response_body(response, resource_type)
+
+
 def observe(resource, token=None, connection_factory=None):
-    repository_path, number, issue_id = request_target(resource)
+    repository_path, number, issue_id, identity = request_target(resource)
     headers = request_headers(token)
     if connection_factory is None:
         connection_factory = http.client.HTTPSConnection
     try:
         with closing(connection_factory(API_HOST, timeout=TIMEOUT_SECONDS)) as connection:
-            connection.request("GET", f"{repository_path}/issues/{number}", headers=headers)
-            with closing(connection.getresponse()) as response:
-                if response.status != 200:
-                    raise ObservationError(f"GitHub issue unavailable (HTTP {response.status})")
-                body = read_response_body(response)
+            if identity is not None:
+                body = get(connection, repository_path, headers, "repository")
+                validate_repository(body, repository_path, identity)
+            body = get(connection, f"{repository_path}/issues/{number}", headers, "issue")
     except (OSError, http.client.HTTPException):
         raise ObservationError("GitHub issue request failed") from None
     return issue_state(body, repository_path, number, issue_id)

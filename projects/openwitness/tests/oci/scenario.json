@@ -1,5 +1,7 @@
 {
   "schema": "openwitness.scenario/v1",
+  "pre_start_observe": [{"observer": "oci-reader", "resource": "fixture-container"}],
+  "observe": [{"observer": "oci-reader", "resource": "fixture-container"}],
   "steps": [
     {
       "id": "write",

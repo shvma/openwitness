@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow, ensure};
-use ow_core::effects::parse_exact_json;
+use ow_core::effects::{EvidenceState, parse_exact_json};
 use ow_stand::{MAX_MESSAGE_BYTES, Operation, Readiness, Reply, Request};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::Ipv4Addr;
@@ -51,7 +51,7 @@ impl Observer {
         resource: &str,
         environment: &BTreeMap<String, String>,
         deadline: Duration,
-    ) -> Value {
+    ) -> EvidenceState {
         let observation = match self {
             Self::Fixture { readiness } => run_fixture_observer(readiness, resource, deadline)
                 .await
@@ -61,8 +61,8 @@ impl Observer {
                 .ok(),
         };
         match observation {
-            Some(value) => json!({"status":"observed","value":value}),
-            None => json!({"status":"unavailable"}),
+            Some(value) => EvidenceState::Observed { value },
+            None => EvidenceState::Unavailable,
         }
     }
 }

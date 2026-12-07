@@ -154,7 +154,7 @@ fn select_snapshots(contract: &Contract, observations: &Observations) -> Vec<Sna
         };
         include(check.outcome_phase());
         if check.op == Op::Unchanged {
-            include(Phase::Before);
+            include(check.baseline_phase());
         }
     }
     let steps: HashMap<_, _> = observations

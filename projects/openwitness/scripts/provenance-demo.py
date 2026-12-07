@@ -165,7 +165,7 @@ def check_run(cli, fixture, output, policy, keys, scratch):
     }
 
 
-def check_incident_bundles(cli, output, policy, results, scratch):
+def check_incident_bundles(cli, fixture, output, policy, results, scratch):
     private = scratch / "incident-exporter.key"
     public = output / "incident-exporter.pub"
     demo.command(cli, "keygen", "--private-key", private, "--public-key", public)
@@ -204,7 +204,27 @@ def check_incident_bundles(cli, output, policy, results, scratch):
             )),
             f"{mode}: incident bundle is not the expected minimized signed projection",
         )
+        source_args = [
+            cli, "incident-bundle", "verify-sources", "--bundle", bundle_file,
+            "--bundle-sha256", pin, "--export-public-key", public, "--require-observation",
+            "--journal", run / "journal.jsonl", "--policy", policy,
+            "--checkpoint", run / "checkpoint.json", "--checkpoint-sha256", result["checkpoint_sha256"],
+            "--contract", demo.CONTRACT, "--observations",
+        ]
+        independently_verified = json.loads(demo.command(
+            *source_args, fixture / "publisher" / mode / "observations.json",
+            expected=0 if mode == "baseline" else 3,
+        ))
+        demo.require(
+            independently_verified["source_verified"]
+            and independently_verified["effect_verdict"] == result["effect_verdict"]
+            and independently_verified["projection"] == expected,
+            f"{mode}: evidence could not be independently recomputed",
+        )
+        other = "acl-drift" if mode == "baseline" else "baseline"
+        demo.command(*source_args, fixture / "publisher" / other / "observations.json", expected=2)
         result["incident_bundle_sha256"] = pin
+        result["incident_sources_verified"] = True
 
 
 @contextlib.contextmanager
@@ -329,7 +349,7 @@ def run(bins, output):
             mode: check_run(cli, fixture / "publisher" / mode, output / mode, policy, keys, scratch)
             for mode in ("baseline", "acl-drift")
         }
-        check_incident_bundles(cli, output, policy, results, scratch)
+        check_incident_bundles(cli, fixture, output, policy, results, scratch)
         receiver_statuses = check_receiver(cli, fixture, output, policy, results, scratch)
     demo.require(results["baseline"]["artifact_sha256"] == results["acl-drift"]["artifact_sha256"],
                  "fixture runs used different artifacts")

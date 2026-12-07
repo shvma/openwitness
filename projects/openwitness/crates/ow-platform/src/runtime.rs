@@ -491,14 +491,41 @@ pub fn correlate_with_verified_context(
     verified: VerifiedJournal,
 ) -> Result<IncidentReport> {
     let unmatched_approvals = verified.unmatched_approvals().to_vec();
+    let (observations, observations_sha256) = verify_observed_calls(&verified, raw_observations)?;
+    let observer_issuer = verified
+        .observer_issuer
+        .context("provenance has no observation signer")?;
+    let mut report = correlate_with_context(contract, &observations, bindings, imports)?;
+    for (row, provenance) in report.calls.iter_mut().zip(verified.calls) {
+        row.provenance = Some(provenance);
+    }
+    report.provenance = Some(TraceProvenance {
+        initiator: verified.initiator,
+        gateway_issuer: verified.gateway_issuer,
+        observer_issuer,
+        artifact_sha256: verified.artifact_sha256,
+        observations_sha256,
+        checkpoint_issuer: verified.checkpoint_issuer,
+        checkpoint_sha256: verified.checkpoint_sha256,
+        policy_sha256: verified.policy_sha256,
+        unmatched_approvals,
+    });
+    Ok(report)
+}
+
+pub(crate) fn verify_observed_calls(
+    verified: &VerifiedJournal,
+    raw_observations: &str,
+) -> Result<(Observations, String)> {
     let observations_sha256 = sha256_hex(raw_observations.as_bytes());
     ensure!(
         verified.observations_sha256.as_deref() == Some(observations_sha256.as_str()),
         "provenance does not attest these observation bytes"
     );
-    let observer_issuer = verified
-        .observer_issuer
-        .context("provenance has no observation signer")?;
+    ensure!(
+        verified.observer_issuer.is_some(),
+        "provenance has no observation signer"
+    );
     let observations = Observations::parse(raw_observations)?;
     ensure!(
         verified.run_id == observations.run_id,
@@ -516,20 +543,5 @@ pub fn correlate_with_verified_context(
             "provenance does not match the observed call sequence"
         );
     }
-    let mut report = correlate_with_context(contract, &observations, bindings, imports)?;
-    for (row, provenance) in report.calls.iter_mut().zip(verified.calls) {
-        row.provenance = Some(provenance);
-    }
-    report.provenance = Some(TraceProvenance {
-        initiator: verified.initiator,
-        gateway_issuer: verified.gateway_issuer,
-        observer_issuer,
-        artifact_sha256: verified.artifact_sha256,
-        observations_sha256,
-        checkpoint_issuer: verified.checkpoint_issuer,
-        checkpoint_sha256: verified.checkpoint_sha256,
-        policy_sha256: verified.policy_sha256,
-        unmatched_approvals,
-    });
-    Ok(report)
+    Ok((observations, observations_sha256))
 }

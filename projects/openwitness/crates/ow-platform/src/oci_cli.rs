@@ -311,7 +311,7 @@ pub(crate) enum Operation {
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Evaluate a signed OCI claim against a verified, unstarted container.
+    /// Evaluate signed OCI evidence for a new launch or a watched invocation.
     Admit {
         #[command(flatten)]
         runtime: RuntimeFiles,
@@ -325,6 +325,9 @@ pub(crate) enum Operation {
         policy: PathBuf,
         #[arg(long)]
         requirements: PathBuf,
+        /// Recheck the same running invocation at its exact Docker StartedAt.
+        #[arg(long)]
+        running_started_at: Option<String>,
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -526,6 +529,7 @@ pub(crate) fn run(operation: Operation) -> Result<u8> {
             subject,
             policy,
             requirements,
+            running_started_at,
             output,
         } => {
             let mut inputs = runtime.inputs();
@@ -539,10 +543,17 @@ pub(crate) fn run(operation: Operation) -> Result<u8> {
                 egress_policy,
                 stateful,
             } = runtime.verified()?;
-            ensure!(
-                observation.status == "created",
-                "admission requires an unstarted container"
-            );
+            if let Some(started_at) = running_started_at {
+                ensure!(
+                    observation.status == "running" && observation.started_at == started_at,
+                    "admission recheck requires the original running invocation"
+                );
+            } else {
+                ensure!(
+                    observation.status == "created",
+                    "admission requires an unstarted container"
+                );
+            }
             let envelope: Option<Envelope> = attestation
                 .try_exists()?
                 .then(|| load(&attestation))

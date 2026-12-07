@@ -44,6 +44,13 @@ pub struct Check {
     pub resource: String,
     pub pointer: String,
     pub op: Op,
+    /// Selects the baseline for `unchanged`. `pre_start` is available only at run scope.
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub before_phase: Option<Phase>,
     /// Selects the comparison snapshot. `final` is available only at run scope.
     #[serde(
         default,
@@ -60,6 +67,10 @@ pub struct Check {
 }
 
 impl Check {
+    pub fn baseline_phase(&self) -> Phase {
+        self.before_phase.unwrap_or(Phase::Before)
+    }
+
     pub fn outcome_phase(&self) -> Phase {
         self.after_phase.unwrap_or(Phase::After)
     }
@@ -121,6 +132,7 @@ pub struct Snapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
+    PreStart,
     Before,
     After,
     Final,
@@ -163,6 +175,12 @@ pub struct CheckReport {
     pub resource: String,
     pub pointer: String,
     pub op: Op,
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub before_phase: Option<Phase>,
     #[serde(
         default,
         deserialize_with = "present_value",
@@ -279,7 +297,22 @@ impl Contract {
                 );
             }
             ensure!(
-                check.outcome_phase() != Phase::Before,
+                check.before_phase.is_none() || check.op == Op::Unchanged,
+                "check {:?}: before_phase is only valid for unchanged",
+                check.id
+            );
+            ensure!(
+                matches!(check.baseline_phase(), Phase::Before | Phase::PreStart),
+                "check {:?}: before_phase must be before or pre_start",
+                check.id
+            );
+            ensure!(
+                check.baseline_phase() != Phase::PreStart || check.step.is_none(),
+                "check {:?}: pre_start observations require run scope",
+                check.id
+            );
+            ensure!(
+                matches!(check.outcome_phase(), Phase::After | Phase::Final),
                 "check {:?}: after_phase must be after or final",
                 check.id
             );
@@ -335,6 +368,11 @@ impl Observations {
             ensure!(
                 snapshot.phase != Phase::Final || snapshot.call_id.is_none(),
                 "final snapshot for {:?} requires run scope",
+                snapshot.resource
+            );
+            ensure!(
+                snapshot.phase != Phase::PreStart || snapshot.call_id.is_none(),
+                "pre_start snapshot for {:?} requires run scope",
                 snapshot.resource
             );
             if let Some(call_id) = &snapshot.call_id {
@@ -567,7 +605,7 @@ fn evaluate_check<'a>(
         Op::NotEqual => after.is_some() && after != check.expected.as_ref(),
         Op::Exists => after.is_some(),
         Op::Absent => after.is_none(),
-        Op::Unchanged => match snapshots.read(check, call_id, Phase::Before) {
+        Op::Unchanged => match snapshots.read(check, call_id, check.baseline_phase()) {
             Ok(before) => {
                 result.before = before;
                 before == after
@@ -687,6 +725,7 @@ pub fn evaluate(contract: &Contract, observations: &Observations) -> Result<Repo
                 resource: check.resource.clone(),
                 pointer: check.pointer.clone(),
                 op: check.op,
+                before_phase: check.before_phase,
                 after_phase: check.after_phase,
                 expected: check.expected.clone(),
                 before: result.before.cloned(),

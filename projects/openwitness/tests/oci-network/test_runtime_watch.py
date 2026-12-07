@@ -102,6 +102,7 @@ class ControllerWatchTests(unittest.TestCase):
     def setUp(self):
         self.controller = pilot.Controller.__new__(pilot.Controller)
         self.controller.audit_deadline = None
+        self.controller.options = SimpleNamespace(watch_admission=False)
 
     def configure_recovery(self):
         controller = self.controller
@@ -191,38 +192,101 @@ class ControllerWatchTests(unittest.TestCase):
                     self.assertFalse(self.controller.audit_cycle(TARGET, STARTED_AT, Path("/unused"), 250))
                     self.assertTrue(self.controller.confirm_workload_exit(TARGET, STARTED_AT))
 
-    def test_measurement_uses_private_observer_input_and_checks_the_same_start(self):
+    def configure_measurement(self):
         controller = self.controller
         controller.options = SimpleNamespace(observer_env=[])
         controller.socket, controller.docker = Path("/docker.sock"), Path("/docker")
         controller.harness, controller.output = Path("/harness"), Path("/unused")
         controller.network = None
         controller.harness_args = Mock(return_value=["--docker-attach-running"])
-        controller.engine = Mock(side_effect=[b"", b"0\n"])
+        return controller
+
+    def test_measurement_collects_baseline_before_start_with_private_observer_input(self):
+        controller = self.configure_measurement()
+        steps = Mock()
+        controller.engine = steps.engine
+        controller.checked_inspect = steps.inspect
+        controller.engine.side_effect = [b"", b"0\n"]
         expected = {"status": "exited", "started_at": STARTED_AT}
-        controller.checked_inspect = Mock(side_effect=[
+        controller.checked_inspect.side_effect = [
+            (None, {"status": "created"}),
             (None, {"status": "running", "started_at": STARTED_AT}),
             ("terminal-runtime", expected),
+        ]
+        scratch = Path("/unused/private")
+        with (
+            patch.object(pilot, "run_command", steps.harness),
+            patch.object(pilot.time, "monotonic", side_effect=[100, 100, 105, 110, 125, 126]),
+        ):
+            self.assertEqual(controller.measure(TARGET, scratch), ("terminal-runtime", expected))
+
+        self.assertEqual([entry[0] for entry in steps.mock_calls], [
+            "harness", "inspect", "engine", "inspect", "harness", "engine", "inspect",
         ])
-
-        with patch.object(pilot, "run_command") as harness:
-            self.assertEqual(controller.measure(TARGET, Path("/unused")), ("terminal-runtime", expected))
-
-        self.assertIn("--observer-env-stdin", harness.call_args.args[0])
-        self.assertNotIn("env", harness.call_args.kwargs)
-        self.assertEqual(json.loads(harness.call_args.kwargs["input_data"]), {
+        self.assertEqual(controller.engine.call_args_list, [
+            call("container", "start", TARGET, capture=True, timeout=120),
+            call("container", "wait", TARGET, capture=True, timeout=100),
+        ])
+        self.assertEqual(controller.checked_inspect.call_args_list, [
+            call(TARGET, scratch, "measure-pre-start"),
+            call(TARGET, scratch, "measure-running"),
+            call(TARGET, scratch, "after"),
+        ])
+        baseline, measurement = steps.harness.call_args_list
+        shared = ["--docker-attach-running", "--observer-env-stdin", "--docker-container-id", TARGET]
+        self.assertEqual(baseline.args[0], [
+            controller.harness, "pre-start", *shared,
+            "--output", scratch / "pre-start.json", "--", controller.docker,
+        ])
+        self.assertEqual(measurement.args[0], [
+            controller.harness, "run", *shared, "--pre-start-evidence", scratch / "pre-start.json",
+            "--output", controller.output / "observations.json",
+            "--capture", controller.output / "capture.json", "--", controller.docker,
+        ])
+        self.assertEqual(baseline.kwargs["timeout"], 125)
+        self.assertEqual(measurement.kwargs["timeout"], 115)
+        self.assertEqual(baseline.kwargs["input_data"], measurement.kwargs["input_data"])
+        self.assertNotIn("env", baseline.kwargs)
+        self.assertEqual(json.loads(baseline.kwargs["input_data"]), {
             "OW_OCI_CONTAINER_ID": TARGET, "OW_OCI_DOCKER": "/docker", "OW_OCI_SOCKET": "/docker.sock",
         })
 
+    def test_measurement_does_not_start_when_baseline_command_fails(self):
+        controller = self.configure_measurement()
+        controller.engine = Mock()
+        controller.checked_inspect = Mock()
+        with patch.object(pilot, "run_command", side_effect=ValueError("fixture baseline command failed")):
+            with self.assertRaisesRegex(ValueError, "baseline command failed"):
+                controller.measure(TARGET, Path("/unused/private"))
+        controller.engine.assert_not_called()
+        controller.checked_inspect.assert_not_called()
+
+    def test_measurement_requires_created_state_after_the_baseline(self):
+        controller = self.configure_measurement()
+        controller.engine = Mock()
+        controller.checked_inspect = Mock(return_value=(None, {"status": "running"}))
+        with patch.object(pilot, "run_command"):
+            with self.assertRaisesRegex(ValueError, "started before the baseline"):
+                controller.measure(TARGET, Path("/unused/private"))
+        controller.engine.assert_not_called()
+
+    def test_measurement_does_not_start_after_its_baseline_exhausts_the_budget(self):
+        controller = self.configure_measurement()
+        controller.engine = Mock()
+        controller.checked_inspect = Mock(return_value=(None, {"status": "created"}))
+        with (
+            patch.object(pilot, "run_command"),
+            patch.object(pilot.time, "monotonic", side_effect=[100, 100, 225]),
+            self.assertRaisesRegex(ValueError, "measurement deadline expired"),
+        ):
+            controller.measure(TARGET, Path("/unused/private"))
+        controller.engine.assert_not_called()
+
     def test_measurement_rejects_a_different_terminal_start(self):
-        controller = self.controller
-        controller.options = SimpleNamespace(observer_env=[])
-        controller.socket, controller.docker = Path("/docker.sock"), Path("/docker")
-        controller.harness, controller.output = Path("/harness"), Path("/unused")
-        controller.network = None
-        controller.harness_args = Mock(return_value=["--docker-attach-running"])
+        controller = self.configure_measurement()
         controller.engine = Mock(side_effect=[b"", b"0\n"])
         controller.checked_inspect = Mock(side_effect=[
+            (None, {"status": "created"}),
             (None, {"status": "running", "started_at": STARTED_AT}),
             ("terminal-runtime", {"status": "exited", "started_at": "2026-11-30T08:00:01Z"}),
         ])

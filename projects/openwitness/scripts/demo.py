@@ -234,6 +234,7 @@ def run(bins, output):
         require(not (consumer / "mixed-capture.dsse.json").exists(), "mixed run was signed")
         run_trace(cli, output, observation_paths["acl-drift"])
         gate_cases = run_gate(cli, consumer, capture_paths, admissions)
+        lifecycle_cases = run_lifecycle(bins, output / "lifecycle", private, policy)
 
     save(output / "summary.json", {
         "external_mcp_gateway": False,
@@ -248,11 +249,65 @@ def run(bins, output):
         ],
         "http_cases": gate_cases,
         "offline_replay": replay_case,
+        "pre_start_cases": lifecycle_cases,
     })
 
     for mode, (verdict, decision, _) in MODES.items():
         print(f"{mode:17} {verdict:12} {decision}")
     print("fixed-configuration release comparison, trust pins, record correlation and HTTP admission verified")
+
+
+def run_lifecycle(bins, output, private_key, existing_policy):
+    output.mkdir()
+    cli, harness, fixture = (bins / name for name in ("openwitness", "ow-harness", "ow-fixture"))
+    steps = load(CONTRACT)["steps"]
+    check_id = "lifecycle.visibility"
+    policy = output / "policy.json"
+    save(policy, {**load(existing_policy), "required_checks": [check_id]})
+    results = {}
+    for decision, verdict, resource, include_baseline, code in (
+        ("allow", "consistent", "untouched-draft", True, 0),
+        ("deny", "drift", "draft-1", True, 3),
+        ("review", "uncheckable", "untouched-draft", False, 4),
+    ):
+        folder = output / decision
+        folder.mkdir()
+        scope = {"observer": "fixture-reader", "resource": resource}
+        scenario, contract = folder / "scenario.json", folder / "contract.json"
+        document = {"schema": "openwitness.scenario/v1", "steps": steps, "observe": [scope]}
+        if include_baseline:
+            document["pre_start_observe"] = [scope]
+        save(scenario, document)
+        save(contract, {
+            "schema": "openwitness.effect-contract/v1",
+            "steps": steps,
+            "checks": [{
+                "id": check_id, **scope, "pointer": "",
+                "op": "unchanged", "before_phase": "pre_start",
+            }],
+        })
+        requirements, capture = folder / "requirements.json", folder / "capture.json"
+        observations, envelope = folder / "observations.json", folder / "attestation.json"
+        demo_args = ("--fixture", fixture, "--stand", bins / "ow-stand", "--mode", "baseline", "--scenario", scenario)
+        command(harness, "demo-plan", *demo_args, "--output", requirements)
+        command(harness, "demo", *demo_args, "--output", observations, "--capture", capture)
+        verify_args = ("--contract", contract, "--observations", observations)
+        report = json.loads(command(cli, "verify", *verify_args, expected=code))
+        require(report["verdict"] == verdict, f"unexpected lifecycle verdict for {decision}")
+        command(
+            cli, "issue", *verify_args, "--capture", capture, "--artifact", fixture,
+            "--subject", SUBJECT, "--issuer", ISSUER, "--private-key", private_key,
+            "--ttl-seconds", 3600, "--output", envelope,
+        )
+        admitted = folder / "decision.json"
+        command(
+            cli, "admit", "--contract", contract, "--artifact", fixture, "--subject", SUBJECT,
+            "--policy", policy, "--requirements", requirements, "--attestation", envelope,
+            "--output", admitted, expected=code,
+        )
+        require(load(admitted)["status"] == decision, f"unexpected signed lifecycle decision for {decision}")
+        results[decision] = verdict
+    return results
 
 
 def run_replay(cli, consumer, policy, capture, envelope):

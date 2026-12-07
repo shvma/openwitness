@@ -3,6 +3,14 @@
   "steps": [{"id": "write", "tool": "set_label", "arguments": {"label": "approved"}}],
   "checks": [
     {
+      "id": "fixture.container",
+      "observer": "oci-reader",
+      "resource": "fixture-container",
+      "pointer": "/id",
+      "op": "unchanged",
+      "before_phase": "pre_start"
+    },
+    {
       "id": "fixture.label",
       "step": "write",
       "observer": "oci-reader",

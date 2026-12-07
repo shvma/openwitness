@@ -24,11 +24,12 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 ISSUER = "openwitness.oci-test-issuer"
 SUBJECT = "example/oci-fixture"
+SUITE_SUBJECT = "example/oci-suite"
 BASE_IMAGE = "python:3.12-alpine@sha256:5789aa194f757888f41fa3d48e14b6feaa1b57c0af0b56fcb1372d6474d3bff0"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 INDEX = "application/vnd.oci.image.index.v1+json"
 DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
-CHECKS = ["fixture.label", "fixture.sandbox"]
+CHECKS = ["fixture.container", "fixture.label", "fixture.sandbox"]
 ZERO_TIME = "0001-01-01T00:00:00Z"
 
 
@@ -127,7 +128,63 @@ def assert_lifecycle(docker, runtime, allowed, started_at, completed_at, retaine
     require(events == expected, "Docker start events disagree with admission")
 
 
-def check_kubernetes_admission(cli, output, images, contract, policy, requirements, good, drift, wrong):
+def fixture_boundaries(snapshots):
+    return [
+        (snapshot["phase"], snapshot["state"])
+        for snapshot in snapshots
+        if snapshot["observer"] == "oci-reader" and snapshot["resource"] == "fixture-container"
+        and snapshot["phase"] in {"pre_start", "after"} and "call_id" not in snapshot
+    ]
+
+
+def prepare_kubernetes_suite(pilot, output, image, contract, policy, observe, private, trial_env):
+    suite_output = output / "kubernetes-suite"
+    suite_output.mkdir()
+    alternate_scenario = suite_output / "second-scenario.json"
+    alternate_contract = suite_output / "second-contract.json"
+    scenario = load(HERE / "scenario.json")
+    scenario["steps"][0]["id"] = "write-second"
+    save(alternate_scenario, scenario)
+    alternate = load(contract)
+    alternate["steps"][0]["id"] = "write-second"
+    for check in alternate["checks"]:
+        if check.get("step") == "write":
+            check["step"] = "write-second"
+    save(alternate_contract, alternate)
+
+    scenarios, attestations = [], {}
+    for name, scenario_contract, observer_args in (
+        ("initial", contract, observe),
+        ("second", alternate_contract, ("--scenario", alternate_scenario, *observe[2:])),
+    ):
+        measured = suite_output / name
+        command(
+            *pilot, "measure", *image.args(), *observer_args, "--contract", scenario_contract,
+            "--subject", SUITE_SUBJECT, "--issuer", ISSUER, "--private-key", private,
+            "--output", measured, env=trial_env,
+        )
+        scenarios.append({
+            "id": name, "contract": str(scenario_contract), "policy": str(policy),
+            "requirements": str(measured / "requirements.json"),
+        })
+        attestations[name] = load(measured / "attestation.json")
+
+    suite = suite_output / "suite.json"
+    complete, incomplete = suite_output / "complete.json", suite_output / "incomplete.json"
+    save(suite, {"schema": "openwitness.suite/v1", "scenarios": scenarios})
+    for path, evidence in ((complete, attestations), (incomplete, {"initial": attestations["initial"]})):
+        save(path, {"schema": "openwitness.suite-attestations/v1", "attestations": evidence})
+    return suite, complete, incomplete
+
+
+def pod_spec(approved, image, architecture, container_kind):
+    spec = {"nodeSelector": {"kubernetes.io/os": "linux", "kubernetes.io/arch": architecture},
+            "containers": [{"image": approved, "name": "fixture"}]}
+    spec[container_kind] = [{"image": image, "name": "candidate"}]
+    return spec
+
+
+def check_kubernetes_admission(cli, output, images, contract, policy, requirements, good, drift, wrong, suite):
     namespace = "ow-fixture"
     registry = "registry.example/fixture"
     catalog = output / "kubernetes-catalog.json"
@@ -144,9 +201,23 @@ def check_kubernetes_admission(cli, output, images, contract, policy, requiremen
         image = images[mode]
         releases.append({"namespace": ns, "image": reference, "platform": image.platform, "subject": SUBJECT,
                          "manifest": str(image.manifest), "config": str(image.config), "attestation": str(envelope)})
+    suite_path, suite_complete, suite_incomplete = suite
+    pod_file = output / "kubernetes-pinned-pod.json"
+    save(pod_file, {"apiVersion": "v1", "kind": "Pod", "spec": pod_spec(approved, approved, arch, "containers")})
+    pod_pin = command(cli, "kubernetes-pod-profile", "--pod", pod_file).strip()
+    for namespace_name, attestations in (("ow-suite", suite_complete), ("ow-suite-incomplete", suite_incomplete)):
+        image = images["baseline"]
+        releases.append({
+            "namespace": namespace_name, "image": approved, "platform": image.platform,
+            "subject": SUITE_SUBJECT, "manifest": str(image.manifest), "config": str(image.config),
+            "scenario_attestations": str(attestations), "pod_profile_sha256": pod_pin,
+        })
     save(catalog, {
         "schema": "openwitness.gate/v1",
-        "subjects": [{"name": SUBJECT, "contract": str(contract), "policy": str(policy), "requirements": str(requirements)}],
+        "subjects": [
+            {"name": SUBJECT, "contract": str(contract), "policy": str(policy), "requirements": str(requirements)},
+            {"name": SUITE_SUBJECT, "suite": str(suite_path)},
+        ],
         "kubernetes_releases": releases,
     })
     pin = command(cli, "catalog-fingerprint", "--catalog", catalog).strip()
@@ -171,14 +242,23 @@ def check_kubernetes_admission(cli, output, images, contract, policy, requiremen
                 ("mutable-image", f"{registry}:latest", namespace, arch, "containers", False),
                 ("unapproved-init", candidate, namespace, arch, "initContainers", False),
                 ("unapproved-ephemeral", candidate, namespace, arch, "ephemeralContainers", False),
+                ("suite-and-profile", approved, "ow-suite", arch, "containers", True),
+                ("suite-missing-scenario", approved, "ow-suite-incomplete", arch, "containers", False),
+                ("profile-command-drift", approved, "ow-suite", arch, "containers", False),
+                ("profile-scheduled-update", approved, "ow-suite", arch, "containers", True),
+                ("profile-added-ephemeral", approved, "ow-suite", arch, "ephemeralContainers", False),
             ):
-                spec = {"nodeSelector": {"kubernetes.io/os": "linux", "kubernetes.io/arch": node_arch},
-                        "containers": [{"image": approved, "name": "fixture"}]}
-                spec[container_kind] = [{"image": image, "name": "candidate"}]
+                spec = pod_spec(approved, image, node_arch, container_kind)
+                if name == "profile-command-drift":
+                    spec["containers"][0]["command"] = ["/bin/true"]
                 ephemeral = container_kind == "ephemeralContainers"
+                if name == "profile-scheduled-update":
+                    spec["nodeName"] = "fixture-node"
+                if name == "profile-added-ephemeral":
+                    spec["containers"][0]["name"] = "candidate"
                 review = {"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "request": {
                     "uid": name, "namespace": ns, "resource": {"group": "", "version": "v1", "resource": "pods"},
-                    "operation": "UPDATE" if ephemeral else "CREATE",
+                    "operation": "UPDATE" if ephemeral or "nodeName" in spec else "CREATE",
                     "subResource": "ephemeralcontainers" if ephemeral else "",
                     "object": {"apiVersion": "v1", "kind": "Pod", "metadata": {"namespace": ns}, "spec": spec},
                 }}
@@ -191,6 +271,9 @@ def check_kubernetes_admission(cli, output, images, contract, policy, requiremen
                     decision = body["response"]
                     require(decision["uid"] == name and decision["allowed"] is accepted,
                             f"Kubernetes review {name} returned {decision}")
+                    if name in {"profile-command-drift", "profile-added-ephemeral"}:
+                        require(decision["status"]["reason"] == "OpenWitnessPodProfileMismatch",
+                                "profile drift was not reported")
                 results[name] = accepted
             return results
         finally:
@@ -204,6 +287,7 @@ def main():
     parser.add_argument("--docker", default=shutil.which("docker"), type=Path)
     parser.add_argument("--socket", default="/var/run/docker.sock", type=Path)
     parser.add_argument("--base-image", default=BASE_IMAGE)
+    parser.add_argument("--pull-base", action="store_true", help="pull the pinned fixture base before testing")
     parser.add_argument("--bin-dir", default=ROOT / "target/debug", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--export-approved-image", action="store_true", help="keep the measured fixture OCI archive for a local Kubernetes test")
@@ -219,6 +303,9 @@ def main():
     ]
     platform = command(*docker, "version", "--format", "{{.Server.Os}}/{{.Server.Arch}}").strip()
     require(platform in {"linux/amd64", "linux/arm64"}, f"unexpected Docker platform {platform}")
+    if args.pull_base:
+        require(re.search(r"@sha256:[a-f0-9]{64}$", args.base_image), "fixture base must be pinned for a pull")
+        command(*docker, "image", "pull", "--platform", platform, args.base_image)
     command(*docker, "image", "inspect", args.base_image)
     output = args.output.resolve()
     output.mkdir(parents=True)
@@ -278,6 +365,7 @@ def run_suite(cli, pilot, docker, scratch, output, images, trial_env):
     command(*pilot, "plan", *observe, "--output", pinned, env=trial_env)
     requirements = pinned / "requirements.json"
     interfaces = set()
+    lifecycle = {}
     for mode, wanted in (("baseline", 0), ("drift", 3)):
         measured = output / f"{mode}-measurement"
         command(
@@ -291,8 +379,21 @@ def run_suite(cli, pilot, docker, scratch, output, images, trial_env):
         signed_digest = payload["subject"][0]["digest"]["sha256"]
         require(f"sha256:{signed_digest}" == images[mode].digest, "signed subject is not the manifest digest")
         runtime = load(measured / "runtime.json")
-        measurement = payload["predicate"]["evidence"]["measurement"]
-        require(measurement["id"] == runtime["container_id"], "signed measurement container differs")
+        container = runtime["container_id"]
+        claim = payload["predicate"]["evidence"]
+        observations = load(measured / "observations.json")
+        require(observations["run_id"] == container, "observed measurement container differs")
+        require(fixture_boundaries(observations["snapshots"]) == [
+            ("pre_start", {"status": "observed", "value": {"id": container, "status": "created"}}),
+            ("after", {"status": "observed", "value": {"id": container, "status": "running"}}),
+        ], "container boundary observations do not match Docker lifecycle")
+        expected_signed_state = {"status": "observed", "value": {"id": container}}
+        require(fixture_boundaries(claim["evidence"]["snapshots"]) == [
+            ("pre_start", expected_signed_state), ("after", expected_signed_state),
+        ], "signed boundary observations do not identify the measured container")
+        lifecycle[mode] = {"pre_start": "created", "after": "running", "signed_container_id": container}
+        measurement = claim["measurement"]
+        require(measurement["id"] == container, "signed measurement container differs")
         require(measurement["status"] == "exited" and measurement["exit_code"] == 0, "signed measurement did not exit cleanly")
         for key in ("started_at", "finished_at"):
             require(measurement[key] not in ("", ZERO_TIME), f"signed measurement has no {key}")
@@ -325,7 +426,10 @@ def run_suite(cli, pilot, docker, scratch, output, images, trial_env):
     tampered_env["signatures"][0]["sig"] = ("A" if signature[0] != "A" else "B") + signature[1:]
     tampered = output / "tampered.json"
     save(tampered, tampered_env)
-    kubernetes = check_kubernetes_admission(cli, output, images, contract, policy, requirements, good, drift, tampered)
+    suite = prepare_kubernetes_suite(pilot, output, baseline, contract, policy, observe, private, trial_env)
+    kubernetes = check_kubernetes_admission(
+        cli, output, images, contract, policy, requirements, good, drift, tampered, suite,
+    )
     different_requirements = output / "different-requirements.json"
     different = load(requirements)
     different["configuration_sha256"] = "0" * 64
@@ -391,6 +495,7 @@ def run_suite(cli, pilot, docker, scratch, output, images, trial_env):
         "platform": baseline.platform,
         "baseline_manifest": baseline.digest,
         "drift_manifest": images["drift"].digest,
+        "measurement_boundaries": lifecycle,
         "checks": tests,
         "kubernetes_admission_reviews": kubernetes,
     })

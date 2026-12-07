@@ -7,13 +7,16 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use ow_admission::{Envelope, MAX_SIGNATURES};
-use ow_core::interface::sha256_hex;
+use ow_core::{effects::parse_exact_json, interface::sha256_hex};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
+    files::ReadBudget,
     oci_identity::{OciImageIdentity, parse_image, validate_digest},
-    parse_json, read_text,
+    parse_json,
+    suite::parse_attestations,
+    validate_sha256,
 };
 
 pub(crate) const MAX_REVIEW_BYTES: usize = 2 * 1024 * 1024;
@@ -27,6 +30,7 @@ const KIND: &str = "AdmissionReview";
 pub(crate) enum DenialReason {
     InvalidPodProfile,
     ImageNotConfigured,
+    PodProfileMismatch,
     EvidenceRejected,
     VerificationBudgetExceeded,
 }
@@ -41,6 +45,10 @@ impl DenialReason {
             Self::ImageNotConfigured => (
                 "OpenWitnessImageNotConfigured",
                 "OpenWitness requires an OCI release for every Pod image in the requested namespace and platform",
+            ),
+            Self::PodProfileMismatch => (
+                "OpenWitnessPodProfileMismatch",
+                "OpenWitness requires the Pod spec pinned by the release policy",
             ),
             Self::EvidenceRejected => (
                 "OpenWitnessEvidenceRejected",
@@ -64,21 +72,42 @@ pub(crate) struct KubernetesReleaseFile {
     platform: String,
     manifest: PathBuf,
     config: PathBuf,
-    attestation: PathBuf,
+    attestation: Option<PathBuf>,
+    scenario_attestations: Option<PathBuf>,
+    #[serde(default)]
+    pod_profile_sha256: Option<String>,
 }
 
 pub(crate) struct KubernetesRelease {
     pub(crate) subject: String,
     pub(crate) image: OciImageIdentity,
-    pub(crate) attestation: Envelope,
+    pub(crate) evidence: KubernetesEvidence,
     attestation_sha256: String,
+    pod_profile_sha256: Option<String>,
+}
+
+pub(crate) enum KubernetesEvidence {
+    Single(Envelope),
+    Suite(BTreeMap<String, Envelope>),
+}
+
+fn validate_envelope(envelope: &Envelope) -> Result<()> {
+    ensure!(
+        !envelope.signatures.is_empty() && envelope.signatures.len() <= MAX_SIGNATURES,
+        "invalid number of Kubernetes OCI attestation signatures"
+    );
+    Ok(())
 }
 
 #[derive(Default)]
 pub(crate) struct KubernetesCatalog(BTreeMap<String, BTreeMap<String, KubernetesRelease>>);
 
 impl KubernetesCatalog {
-    pub(crate) fn load(parent: &Path, files: Vec<KubernetesReleaseFile>) -> Result<Self> {
+    pub(crate) fn load(
+        parent: &Path,
+        files: Vec<KubernetesReleaseFile>,
+        budget: &mut ReadBudget,
+    ) -> Result<Self> {
         ensure!(files.len() <= MAX_RELEASES, "too many Kubernetes releases");
         let mut catalog = Self::default();
         let mut evidence_bytes = 0;
@@ -88,36 +117,53 @@ impl KubernetesCatalog {
                 "invalid Kubernetes namespace"
             );
             let digest = image_digest(&file.image)?;
+            if let Some(profile) = &file.pod_profile_sha256 {
+                validate_sha256(profile).context("invalid Kubernetes Pod profile pin")?;
+            }
             ensure!(
                 matches!(file.platform.as_str(), "linux/amd64" | "linux/arm64"),
                 "Kubernetes releases require linux/amd64 or linux/arm64"
             );
-            let manifest = read_text(&parent.join(&file.manifest))?;
-            let config = read_text(&parent.join(&file.config))?;
+            let manifest = budget.read_text(&parent.join(&file.manifest))?;
+            let config = budget.read_text(&parent.join(&file.config))?;
             let image = parse_image(
                 manifest.as_bytes(),
                 config.as_bytes(),
                 digest,
                 &file.platform,
             )?;
-            let attestation = read_text(&parent.join(&file.attestation))?;
+            let (path, suite) = match (&file.attestation, &file.scenario_attestations) {
+                (Some(path), None) => (path, false),
+                (None, Some(path)) => (path, true),
+                _ => anyhow::bail!(
+                    "Kubernetes release requires exactly one attestation or scenario_attestations file"
+                ),
+            };
+            let attestation = budget.read_text(&parent.join(path))?;
             evidence_bytes += attestation.len();
             ensure!(
                 evidence_bytes <= MAX_ATTESTATIONS_BYTES,
                 "Kubernetes catalog evidence exceeds byte budget"
             );
+            let evidence = if suite {
+                let scenarios = parse_attestations(&attestation)?;
+                for envelope in scenarios.values() {
+                    validate_envelope(envelope)?;
+                }
+                KubernetesEvidence::Suite(scenarios)
+            } else {
+                let envelope = parse_json(&attestation)
+                    .context("invalid Kubernetes OCI attestation envelope")?;
+                validate_envelope(&envelope)?;
+                KubernetesEvidence::Single(envelope)
+            };
             let release = KubernetesRelease {
                 subject: file.subject,
                 image,
                 attestation_sha256: sha256_hex(attestation.as_bytes()),
-                attestation: parse_json(&attestation)
-                    .context("invalid Kubernetes OCI attestation envelope")?,
+                evidence,
+                pod_profile_sha256: file.pod_profile_sha256,
             };
-            ensure!(
-                !release.attestation.signatures.is_empty()
-                    && release.attestation.signatures.len() <= MAX_SIGNATURES,
-                "invalid number of Kubernetes OCI attestation signatures"
-            );
             let previous = catalog
                 .0
                 .entry(file.namespace)
@@ -154,7 +200,28 @@ impl KubernetesCatalog {
                 })
             })
             .collect::<Vec<_>>();
-        Ok(Some(sha256_hex(&serde_json::to_vec(&entries)?)))
+        let profiles: Vec<_> = self
+            .0
+            .iter()
+            .flat_map(|(namespace, releases)| {
+                releases.iter().filter_map(move |(reference, release)| {
+                    release
+                        .pod_profile_sha256
+                        .as_deref()
+                        .map(|profile| (namespace, reference, profile))
+                })
+            })
+            .collect();
+        let encoded = if profiles.is_empty() {
+            serde_json::to_vec(&entries)?
+        } else {
+            serde_json::to_vec(&(
+                "openwitness.kubernetes-catalog-profiles/v1",
+                entries,
+                profiles,
+            ))?
+        };
+        Ok(Some(sha256_hex(&encoded)))
     }
 
     pub(crate) fn verify(
@@ -173,10 +240,40 @@ impl KubernetesCatalog {
                     release.image.platform.strip_prefix("linux/") == Some(request.arch.as_str())
                 })
                 .ok_or(DenialReason::ImageNotConfigured)?;
+            if release
+                .pod_profile_sha256
+                .as_deref()
+                .is_some_and(|expected| expected != request.profile_sha256)
+            {
+                return Err(DenialReason::PodProfileMismatch);
+            }
             decide(release)?;
         }
         Ok(())
     }
+}
+
+/// Fingerprint the finalized Pod spec; scheduling owns nodeName after creation.
+pub fn kubernetes_pod_profile_sha256(document: &str) -> Result<String> {
+    let pod = parse_exact_json(document)?;
+    ensure!(
+        pod["apiVersion"] == "v1" && pod["kind"] == "Pod",
+        "expected a v1 Pod"
+    );
+    profile_sha256(&pod["spec"])
+}
+
+fn profile_sha256(spec: &Value) -> Result<String> {
+    let mut profile = spec.clone();
+    profile
+        .as_object_mut()
+        .context("Pod spec is not an object")?
+        .remove("nodeName");
+    profile.sort_all_objects();
+    Ok(sha256_hex(&serde_json::to_vec(&(
+        "openwitness.kubernetes-pod-spec/v1",
+        profile,
+    ))?))
 }
 
 fn image_digest(reference: &str) -> Result<&str> {
@@ -240,6 +337,7 @@ pub(crate) struct PodRequest {
     namespace: String,
     arch: String,
     images: BTreeSet<String>,
+    profile_sha256: String,
 }
 
 impl Review {
@@ -328,6 +426,7 @@ impl Review {
             namespace: request.namespace.clone(),
             arch: arch.to_owned(),
             images,
+            profile_sha256: profile_sha256(spec)?,
         })
     }
 

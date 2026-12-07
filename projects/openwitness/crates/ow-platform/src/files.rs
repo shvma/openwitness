@@ -53,6 +53,42 @@ pub fn read_text(path: &Path) -> Result<String> {
         .with_context(|| format!("{} is not UTF-8", path.display()))
 }
 
+pub(crate) struct ReadBudget {
+    remaining_bytes: usize,
+    remaining_references: usize,
+}
+
+impl ReadBudget {
+    pub(crate) fn new(bytes: usize, references: usize) -> Self {
+        Self {
+            remaining_bytes: bytes,
+            remaining_references: references,
+        }
+    }
+
+    pub(crate) fn charge_reference(&mut self, bytes: usize) -> Result<()> {
+        ensure!(
+            self.remaining_references > 0,
+            "source file reference limit exceeded"
+        );
+        ensure!(bytes <= self.remaining_bytes, "source byte budget exceeded");
+        self.remaining_references -= 1;
+        self.remaining_bytes -= bytes;
+        Ok(())
+    }
+
+    pub(crate) fn read_text(&mut self, path: &Path) -> Result<String> {
+        ensure!(
+            self.remaining_references > 0,
+            "source file reference limit exceeded"
+        );
+        let bytes = read_file_limited(path, self.remaining_bytes.min(MAX_JSON_BYTES))
+            .with_context(|| format!("read {} within the source byte budget", path.display()))?;
+        self.charge_reference(bytes.len())?;
+        String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
+    }
+}
+
 pub fn digest_file(path: &Path) -> Result<String> {
     let mut file = open_regular_file(path, "an artifact file")?;
     let mut sha256 = Sha256::new();

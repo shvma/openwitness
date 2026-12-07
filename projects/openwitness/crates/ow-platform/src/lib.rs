@@ -21,6 +21,7 @@ pub use files::{
     create_new, digest_file, fetch, output_outside, publish, read_file_limited, read_text,
     write_json,
 };
+pub use kubernetes::kubernetes_pod_profile_sha256;
 pub use minimize::{arguments_sha256, minimized_evidence};
 
 use anyhow::{Context, Result, ensure};
