@@ -4,7 +4,7 @@
 
 ## Установка с GitHub Releases
 
-Для установки из [выпуска 0.2.1](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.2.1) используйте команды ниже. Для другой опубликованной версии поменяйте `version`. Для [локальных MCP-стендов](../README.md#первый-сквозной-прогон), включая переключение PostgreSQL, соберите `ow-stand` и `ow-fixture` из тега `openwitness-v0.2.1`.
+Для установки из [выпуска 0.2.1](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.2.1) используйте команды ниже. Для другой опубликованной версии поменяйте `version`. Для [локальных MCP-стендов](../README.md#quickstart), включая переключение PostgreSQL, соберите `ow-stand` и `ow-fixture` из тега `openwitness-v0.2.1`.
 
 ```bash
 repo=shvma/openwitness
