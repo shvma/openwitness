@@ -10,6 +10,7 @@ import selectors
 import subprocess
 import sys
 import tempfile
+import time
 from uuid import uuid4
 
 from openwitness_sdk import CatalogMismatch, Client, DecisionStatus, Subject
@@ -124,36 +125,90 @@ def check_revocation(kube, install, binary, bundle, demo, old_fingerprint):
     return {"catalog_sha256": new_fingerprint, "old_pin_rejected": True, "reasons": reasons}
 
 
-def check_network(kube, image, service_ip):
+def probe_security():
+    return {"runAsNonRoot": True, "runAsUser": 65532, "allowPrivilegeEscalation": False,
+            "capabilities": {"drop": ["ALL"]}, "seccompProfile": {"type": "RuntimeDefault"}}
+
+
+def probe_container(name, image, url):
+    return {
+        "name": name, "image": image, "securityContext": probe_security(),
+        "command": ["sh", "-ec",
+                    'for attempt in 1 2 3; do if wget -q -T 2 -O /dev/null "$1"; then '
+                    'echo reachable; exit 0; fi; done; echo unreachable', "network-probe", url],
+    }
+
+
+def create_probe(kube, name, container, *, labels=None, node=None):
+    pod = {"apiVersion": "v1", "kind": "Pod",
+           "metadata": {"name": name, "labels": labels or {}},
+           "spec": {"restartPolicy": "Never", "automountServiceAccountToken": False,
+                    "containers": [container]}}
+    if node:
+        pod["spec"]["nodeSelector"] = {"kubernetes.io/hostname": node}
+        pod["spec"]["tolerations"] = [{"key": "node-role.kubernetes.io/control-plane",
+                                        "operator": "Exists", "effect": "NoSchedule"}]
+    run(*kube, "create", "-f", "-", input_data=json.dumps(pod))
+
+
+def pod_outcome(kube, name):
+    run(*kube, "wait", "--for=jsonpath={.status.phase}=Succeeded", f"pod/{name}", "--timeout=45s")
+    markers = run(*kube, "logs", name).strip().splitlines()
+    return markers[-1] if markers else ""
+
+
+def check_network(kube, other_kube, image, service_ip, gate_pod, gate_node, probe_node):
     outcomes = {}
-    for access in ("allowed", "blocked"):
-        name = f"network-{access}"
-        pod = {
-            "apiVersion": "v1", "kind": "Pod",
-            "metadata": {"name": name, "labels": {"ow-delivery-probe": access}},
-            "spec": {
-                "restartPolicy": "Never",
-                "automountServiceAccountToken": False,
-                "securityContext": {"runAsNonRoot": True, "runAsUser": 65532,
-                                    "seccompProfile": {"type": "RuntimeDefault"}},
-                "containers": [{
-                    "name": "probe", "image": image, "imagePullPolicy": "IfNotPresent",
-                    "command": ["sh", "-ec",
-                                'for attempt in 1 2 3; do if wget -q -T 2 -O /dev/null "$1"; then '
-                                'echo reachable; exit 0; fi; done; echo unreachable',
-                                "network-probe", f"http://{service_ip}:8089/healthz"],
-                    "securityContext": {"allowPrivilegeEscalation": False,
-                                        "capabilities": {"drop": ["ALL"]}},
-                }],
-            },
-        }
-        run(*kube, "create", "-f", "-", input_data=json.dumps(pod))
-        run(*kube, "wait", "--for=jsonpath={.status.phase}=Succeeded", f"pod/{name}", "--timeout=45s")
-        markers = run(*kube, "logs", name).strip().splitlines()
-        outcomes[access] = markers[-1] if markers else ""
-    require(outcomes == {"allowed": "reachable", "blocked": "unreachable"},
-            f"network policy did not select the intended clients: {outcomes}")
+    if probe_node:
+        require(probe_node != gate_node, "choose a probe node different from the Gate node")
+    gate_url = f"http://{service_ip}:8089/healthz"
+    for access, client, label in (
+        ("allowed", kube, "allowed"),
+        ("wrong_label", kube, "blocked"),
+        ("wrong_namespace", other_kube, "allowed"),
+    ):
+        name = f"network-{access.replace('_', '-')}"
+        create_probe(client, name, probe_container("probe", image, gate_url),
+                     labels={"ow-delivery-probe": label}, node=probe_node)
+        outcomes[access] = pod_outcome(client, name)
+
+    # Prove the same target is reachable from an ordinary Pod before probing
+    # egress from the Gate Pod's own network namespace.
+    echo = "network-echo"
+    create_probe(other_kube, echo, {
+        "name": "echo", "image": image, "securityContext": probe_security(),
+        "command": ["python3", "-m", "http.server", "8080", "--bind", "0.0.0.0", "--directory", "/tmp"],
+        "readinessProbe": {"httpGet": {"path": "/", "port": 8080}},
+    }, node=probe_node)
+    run(*other_kube, "wait", "--for=condition=Ready", f"pod/{echo}", "--timeout=45s")
+    echo_ip = run(*other_kube, "get", f"pod/{echo}", "-o", "jsonpath={.status.podIP}").strip()
+    require(bool(echo_ip), "network control Pod has no IP")
+    echo_host = f"[{echo_ip}]" if ":" in echo_ip else echo_ip
+    echo_url = f"http://{echo_host}:8080/"
+    create_probe(kube, "network-egress-control", probe_container("probe", image, echo_url), node=gate_node)
+    outcomes["egress_control"] = pod_outcome(kube, "network-egress-control")
+    probe = "network-egress-gate"
+    container = probe_container(probe, image, echo_url)
+    run(*kube, "patch", f"pod/{gate_pod}", "--subresource=ephemeralcontainers", "--type=merge",
+        "-p", json.dumps({"spec": {"ephemeralContainers": [container]}}))
+    expires = time.monotonic() + 45
+    while time.monotonic() < expires:
+        state = load_kube_pod(kube, gate_pod)
+        terminals = [entry["state"]["terminated"] for entry in state.get("ephemeralContainerStatuses", [])
+                     if entry["name"] == probe and "terminated" in entry.get("state", {})]
+        if terminals:
+            require(terminals[0]["exitCode"] == 0, "Gate egress probe failed")
+            outcomes["gate_egress"] = run(*kube, "logs", gate_pod, "-c", probe).strip()
+            break
+        time.sleep(0.5)
+    require(outcomes == {"allowed": "reachable", "wrong_label": "unreachable",
+                         "wrong_namespace": "unreachable", "egress_control": "reachable",
+                         "gate_egress": "unreachable"}, f"NetworkPolicy outcomes differ: {outcomes}")
     return outcomes
+
+
+def load_kube_pod(kube, name):
+    return json.loads(run(*kube, "get", f"pod/{name}", "-o", "json"))["status"]
 
 
 def test_deployment(args, namespace, base, demo):
@@ -182,7 +237,8 @@ def test_deployment(args, namespace, base, demo):
         "--set-string", f"image.reference={args.image}",
     ]
     if args.probe_image:
-        peers = [{"podSelector": {"matchLabels": {"ow-delivery-probe": "allowed"}}}]
+        peers = [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": namespace}},
+                  "podSelector": {"matchLabels": {"ow-delivery-probe": "allowed"}}}]
         install.extend(["--set-json", f"networkPolicy.ingressFrom={json.dumps(peers)}"])
     binary = args.bin_dir.resolve() / "openwitness"
     expected = catalog_fingerprint(binary, bundle)
@@ -201,16 +257,27 @@ def test_deployment(args, namespace, base, demo):
     require(len(policies["items"]) == 1 and "Egress" in policies["items"][0]["spec"]["policyTypes"],
             "network policy missing")
     pods = json.loads(run(*kube, "get", "pods", "-l", "app.kubernetes.io/instance=delivery", "-o", "json"))
-    image_id = pods["items"][0]["status"]["containerStatuses"][0]["imageID"]
+    [gate] = [pod for pod in pods["items"] if not pod["metadata"].get("deletionTimestamp")]
+    [runtime] = [status for status in gate["status"]["containerStatuses"] if status["name"] == "gate"]
+    require(runtime["ready"] and runtime["imageID"], "the Gate Pod has no ready runtime image")
+    image_id = runtime["imageID"]
+    if args.expected_runtime_digest:
+        image_digest = image_id.rsplit("@", 1)[-1].rsplit("://", 1)[-1]
+        require(image_digest == args.expected_runtime_digest, "the running Gate digest differs from its pin")
     with forward(kube) as url:
         fingerprint, cases = decisions(url, demo)
     require(fingerprint == expected, "the deployed catalog does not match the rollout pin")
-    network = check_network(kube, args.probe_image, service["spec"]["clusterIP"]) if args.probe_image else None
+    network = None
+    if args.probe_image:
+        network = check_network(kube, [*base, "--namespace", f"{namespace}-other"],
+                                args.probe_image, service["spec"]["clusterIP"],
+                                gate["metadata"]["name"], gate["spec"]["nodeName"], args.probe_node)
     revocation = check_revocation(kube, install, binary, bundle, demo, fingerprint)
     return {"kubernetes": json.loads(run(*base, "version", "-o", "json"))["serverVersion"]["gitVersion"],
             "image": args.image, "running_image_id": image_id, "catalog_sha256": fingerprint,
             "namespace_pod_security": "restricted", "external_mcp_gateway": False,
-            "decisions": cases, "network": network, "revocation": revocation}
+            "decisions": cases, "network": network, "gate_node": gate["spec"]["nodeName"],
+            "probe_node": args.probe_node, "revocation": revocation}
 
 
 def main():
@@ -218,7 +285,9 @@ def main():
     parser.add_argument("--kubeconfig", type=Path, required=True)
     parser.add_argument("--context", required=True)
     parser.add_argument("--image", required=True, help="Approved gate image reference, pinned by digest.")
-    parser.add_argument("--probe-image", help="Approved digest-pinned image with sh and BusyBox wget.")
+    parser.add_argument("--probe-image", help="Approved digest-pinned image with Python 3, sh and BusyBox wget.")
+    parser.add_argument("--probe-node", help="Place network probes on this node to exercise a second node.")
+    parser.add_argument("--expected-runtime-digest", help="Expected digest as reported by this cluster's runtime.")
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--chart", type=Path, default=ROOT / "deploy/helm/openwitness")
@@ -226,6 +295,10 @@ def main():
     args = parser.parse_args()
     if args.probe_image and not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", args.probe_image):
         parser.error("--probe-image must be pinned by digest")
+    if args.probe_node and not args.probe_image:
+        parser.error("--probe-node requires --probe-image")
+    if args.expected_runtime_digest and not re.fullmatch(r"sha256:[0-9a-f]{64}", args.expected_runtime_digest):
+        parser.error("--expected-runtime-digest must be a SHA-256 digest")
     args.bin_dir = args.bin_dir.resolve()
     base = ["kubectl", "--kubeconfig", args.kubeconfig, "--context", args.context]
     namespace = f"ow-delivery-{uuid4().hex[:12]}"
@@ -237,10 +310,16 @@ def main():
         demo = Path(scratch) / "demo"
         run(sys.executable, "-B", ROOT / "scripts/demo.py", "--bin-dir", args.bin_dir, "--output", demo)
         run(*base, "create", "-f", "-", input_data=json.dumps(namespace_spec))
+        namespaces = [namespace]
         try:
+            if args.probe_image:
+                other = f"{namespace}-other"
+                namespace_spec["metadata"]["name"] = other
+                run(*base, "create", "-f", "-", input_data=json.dumps(namespace_spec))
+                namespaces.append(other)
             report = test_deployment(args, namespace, base, demo)
         finally:
-            run(*base, "delete", "namespace", namespace, "--wait=true", "--timeout=90s")
+            run(*base, "delete", "namespace", *namespaces, "--wait=true", "--timeout=90s")
     with args.output.open("x", encoding="utf-8") as output:
         json.dump(report, output, indent=2)
         output.write("\n")

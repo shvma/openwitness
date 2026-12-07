@@ -2,17 +2,20 @@
 """Verify HTTP recipient idempotency across a physical PostgreSQL failover."""
 
 from contextlib import contextmanager
+from hashlib import sha256
 from http.client import HTTPConnection
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
 import re
+import secrets as random
 import selectors
 import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 import demo
 
@@ -216,6 +219,85 @@ def check_fenced_gateway(lost, original):
     demo.require(control == {"status": "disarmed"}, "a failed HTTP request stopped the attribution gateway")
 
 
+def check_connector_request(endpoint, token, method, parameters, expected):
+    url = urlsplit(endpoint)
+    demo.require(url.scheme == "http" and url.hostname == "127.0.0.1" and url.port
+                 and url.path == "/mcp", "connector is not on the expected IPv4 loopback endpoint")
+    headers = {"Content-Type": "application/json", "MCP-Protocol-Version": dispatch.MODERN,
+               "Mcp-Method": method}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if method == "tools/call":
+        headers["Mcp-Name"] = "set_label"
+    metadata = {"io.modelcontextprotocol/protocolVersion": dispatch.MODERN}
+    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": {"_meta": metadata, **parameters}}
+    connection = HTTPConnection(url.hostname, url.port, timeout=4)
+    try:
+        connection.request("POST", url.path, body=json.dumps(body), headers=headers)
+        response = connection.getresponse()
+        demo.require(response.status == expected, f"connector returned {response.status}, expected {expected}")
+        return response.read(8192)
+    finally:
+        connection.close()
+
+
+def prove_mcp_connector(db, gateway, prepare, source, secrets):
+    token = random.token_hex(32)
+    secrets.add(token)
+    environment = {dispatch.CONNECTOR_TOKEN_ENV: token, "OW_MCP_CONNECTOR_UPSTREAM": gateway["address"]}
+    connector_digest = sha256(db.executable.read_bytes()).hexdigest()
+    with ready_process(db.executable, "serve-mcp-connector", environment, secrets) as ready:
+        endpoint = ready["endpoint"]
+        connector = {"endpoint": endpoint, "token": token}
+        operation = ("fixture-tenant", "streamable-mcp-label", source)
+        run = prepare(db, gateway, "mcp-http-confirmed", operation, connector=connector)
+        adapter_digest = sha256(run.case.cli.read_bytes()).hexdigest()
+        demo.require(run.scope["artifact_sha256"] == adapter_digest, "guard planned a different adapter")
+        run.open()
+        for credential in (None, "0" * 64 if token != "0" * 64 else "1" * 64):
+            check_connector_request(endpoint, credential, "tools/list", {}, 401)
+        check_connector_request(endpoint, token, "tools/call",
+                                {"name": "set_label", "arguments": dispatch.MUTATION}, 403)
+        ticket_meta = {"io.modelcontextprotocol/protocolVersion": dispatch.MODERN}
+        ticket_meta["openwitness.io/stand-attribution"] = {"address": "127.0.0.1:0", "ticket": "1" * 64}
+        parameters = {"name": "set_label", "arguments": dispatch.MUTATION, "_meta": ticket_meta}
+        check_connector_request(endpoint, token, "tools/call", parameters, 403)
+        ticket_meta["openwitness.io/stand-attribution"]["address"] = gateway["address"]
+        refused = json.loads(check_connector_request(endpoint, token, "tools/call", parameters, 200))["result"]
+        demo.require(refused["isError"] and refused["structuredContent"] == {"status": "rejected"},
+                     "an MCP call without an armed ticket crossed the write boundary")
+        run.case.dispatch(run.permit)
+        applied = history.idempotency_report(run, "succeeded", "applied")
+        window = history.assert_one_record(run, applied)
+        run.decision("mcp-http-observed", "allow", history=window,
+                     checks={name: "consistent" for name in history.CHECKS})
+        run.decision("mcp-http-missing-observation", "review")
+
+        retry = prepare(db, gateway, "mcp-http-retry", operation, connector=connector)
+        retry.open()
+        retry.case.dispatch(retry.permit)
+        reused = history.idempotency_report(retry, "succeeded", "reused")
+        repeated = retry.close()
+        demo.require(retry.scope["run_id"] != run.scope["run_id"]
+                     and not repeated["events"] and repeated["start"] == repeated["end"]
+                     and reused["observation"]["receipt"] == applied["observation"]["receipt"],
+                     "an MCP HTTP retry changed the recorded operation")
+
+        drift = prepare(db, gateway, "mcp-http-drift", (operation[0], "streamable-mcp-drift", source),
+                        connector=connector)
+        drift.open()
+        history.write_visibility(drift.case, "team")
+        history.write_visibility(drift.case, "private")
+        drift.case.dispatch(drift.permit)
+        drift.decision("mcp-http-observed-drift", "deny", history=drift.close(),
+                       checks={"history-acl": "drift"})
+    demo.require(sha256(db.executable.read_bytes()).hexdigest() == connector_digest,
+                 "the connector executable changed during the pilot")
+    return {"protocol": dispatch.MODERN, "observer": "separate-postgresql-role",
+            "connector_sha256": connector_digest, "adapter_sha256": adapter_digest,
+            "unsigned_calls": "rejected", "repeat": "original-receipt-no-write"}
+
+
 def run(bin_dir, output, cluster):
     output.mkdir(parents=True, exist_ok=True)
     primary = history.PostgresFixture(bin_dir / "ow-stand", urls=cluster.primary)
@@ -280,10 +362,12 @@ def run(bin_dir, output, cluster):
                 separate_report["observation"]["revision"] == replay["observation"]["revision"] + 1,
                 "a distinct operation with the same arguments did not advance one revision",
             )
+            connector = prove_mcp_connector(standby, gateway, prepare, cluster.source_id, secrets)
 
     report = {
         "external_gateway": False,
         "recipient": "separate-rust-http-process",
+        "mcp_connector": connector,
         "backend": "postgresql-physical-streaming",
         "replay_before_failover": replay_proof,
         "promotion": promotion,

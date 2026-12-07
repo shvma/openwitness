@@ -12,32 +12,8 @@ import tempfile
 from io import BytesIO
 
 
-PROJECT = "projects/openwitness"
-ROOT_FILES = (
-    "CONTRIBUTING.md",
-    "SECURITY.md",
-    ".github/ISSUE_TEMPLATE/bug_report.yml",
-    ".github/ISSUE_TEMPLATE/config.yml",
-    ".github/ISSUE_TEMPLATE/feature_request.yml",
-    ".github/workflows/openwitness.yml",
-    ".github/workflows/openwitness-release.yml",
-)
 MANIFEST = "scripts/public-source-files.txt"
-README_MARKER = b"\n<!-- workspace-only -->\n"
 PUBLIC_PATH = re.compile(r"[A-Za-z0-9_./-]+\Z")
-ROOT_README = b"""# OpenWitness
-
-Verify the external effects of MCP tools and use signed evidence to qualify an
-exact release.
-
-- [Project overview](projects/openwitness/README.md)
-- [Command-line installation](projects/openwitness/docs/install.md)
-- [Signed action journal](projects/openwitness/docs/provenance.md)
-- [Python SDK](projects/openwitness/docs/sdk.md)
-- [Kubernetes deployment](projects/openwitness/docs/kubernetes.md)
-- [Contributing](CONTRIBUTING.md)
-- [Security](SECURITY.md)
-"""
 
 
 def path_entry(root, name):
@@ -67,21 +43,9 @@ def entries(project_root):
         raise ValueError("source manifest must be sorted and contain unique paths")
     if not {"LICENSE", "README.md", MANIFEST}.issubset(manifest):
         raise ValueError("source manifest must contain README, LICENSE and itself")
-    if "BACKLOG.md" in manifest:
+    if any(PurePosixPath(name).name.casefold() == "backlog.md" for name in manifest):
         raise ValueError("the internal backlog cannot be exported")
-    output = {"README.md": (ROOT_README, 0o644)}
-    for name in manifest:
-        data, mode = path_entry(project_root, name)
-        if name == "README.md":
-            if data.count(README_MARKER) != 1:
-                raise ValueError("README must mark the workspace-only section")
-            data = data.split(README_MARKER, 1)[0]
-            data = data.rstrip() + b"\n" + README_MARKER
-            output["LICENSE"] = path_entry(project_root, "LICENSE")
-        output[f"{PROJECT}/{name}"] = (data, mode)
-    for name in ROOT_FILES:
-        output[name] = path_entry(project_root.parent.parent, name)
-    return output
+    return {name: path_entry(project_root, name) for name in manifest}
 
 
 def export(output):

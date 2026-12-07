@@ -148,7 +148,8 @@ class HistoryRun:
             demo.save(history_file, history)
             demo.command(
                 self.cli, "history", "attest", "--contract", self.contract, "--history", history_file,
-                "--artifact", self.case.peer, "--subject", SUBJECT, "--issuer", ISSUER,
+                "--artifact", self.case.cli if self.case.connector else self.case.peer,
+                "--subject", SUBJECT, "--issuer", ISSUER,
                 "--private-key", self.key, "--output", envelope,
             )
             args.extend(("--attestation", envelope))
@@ -268,6 +269,7 @@ def assert_one_record(run, report):
         "PostgreSQL history does not contain the original committed operation",
     )
     demo.save(run.case.work / "committed-history.json", history)
+    return history
 
 
 def release_concurrent_calls(*runs):

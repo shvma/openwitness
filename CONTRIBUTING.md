@@ -7,7 +7,6 @@ Use [GitHub Issues](https://github.com/shvma/openwitness/issues/new/choose) for 
 Use Rust 1.95 or later and Python 3.9 or later. From the repository root:
 
 ```sh
-cd projects/openwitness
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --exclude ow-sensor --all-targets -- -D warnings
 cargo test --locked --workspace --exclude ow-sensor
@@ -15,7 +14,7 @@ cargo build --locked -p ow-harness -p ow-platform -p ow-fixture -p ow-stand
 python3 -B scripts/demo.py --output "$(mktemp -d)/demo"
 ```
 
-The demo uses a local MCP fixture. Docker, Kubernetes and Linux eBPF checks have separate setup instructions in the [testing guide](projects/openwitness/docs/testing.md).
+The demo uses a local MCP fixture. Docker, Kubernetes and Linux eBPF checks have separate setup instructions in the [testing guide](docs/testing.md).
 
 ## Open a pull request
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Воспроизводит результаты ядра на синтетических фикстурах событий.
-# Запуск из projects/openwitness: bash crates/ow-core/run.sh
+# Запуск из корня репозитория: bash crates/ow-core/run.sh
 # Пишет в results/<дата>-ow-core/: тесты, таблицу мутаций, verdict.json по плечам, политику.
 # cargo-test.txt содержит время прогона: его хеш меняется от запуска к запуску, остальные файлы — нет.
 set -euo pipefail

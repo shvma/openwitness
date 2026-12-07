@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Проверка сенсора ow-sensor на сценариях спайка S5a и первый прогон ow-core на настоящих событиях.
-# Одна команда из projects/openwitness: bash crates/ow-sensor/check/run.sh → results/<дата>-sensor-check/<время>/
+# Одна команда из корня репозитория: bash crates/ow-sensor/check/run.sh → results/<дата>-sensor-check/<время>/
 #
 # Окна вызовов здесь — окна сценариев стенда, снятые harness по CLOCK_MONOTONIC; «инструменты» в
 # tools_list.json — метки сценариев с аннотациями. Это самопроверка стенда, не MCP-сервер.

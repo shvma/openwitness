@@ -1,5 +1,11 @@
+.github/ISSUE_TEMPLATE/bug_report.yml
+.github/ISSUE_TEMPLATE/config.yml
+.github/ISSUE_TEMPLATE/feature_request.yml
+.github/workflows/openwitness-release.yml
+.github/workflows/openwitness.yml
 .gitignore
 CHANGELOG.md
+CONTRIBUTING.md
 Cargo.lock
 Cargo.toml
 LICENSE
@@ -11,6 +17,7 @@ adapters/github-issue/fixtures/mock_observer.py
 adapters/github-issue/fixtures/stdio_peer.py
 adapters/github-issue/read_issue.py
 adapters/github-issue/test_read_issue.py
+assets/openwitness-banner.jpg
 crates/ow-admission/Cargo.toml
 crates/ow-admission/src/dsse.rs
 crates/ow-admission/src/lib.rs
@@ -119,6 +126,7 @@ crates/ow-stand/src/attribution.rs
 crates/ow-stand/src/history.rs
 crates/ow-stand/src/lib.rs
 crates/ow-stand/src/main.rs
+crates/ow-stand/src/mcp_connector.rs
 crates/ow-stand/src/recipient.rs
 deploy/helm/openwitness/Chart.yaml
 deploy/helm/openwitness/templates/_helpers.tpl
@@ -144,6 +152,7 @@ docs/oci-pilot.md
 docs/oci-recovery.md
 docs/oci-stateful.md
 docs/oci-watch.md
+docs/overview.md
 docs/platform.md
 docs/provenance.md
 docs/qualification.md
@@ -200,6 +209,7 @@ spike/cgroup/scenarios/a_fresh.sh
 spike/cgroup/scenarios/b_pooled.sh
 spike/cgroup/scenarios/c_forget.sh
 tests/delivery/check-kubernetes.py
+tests/delivery/kind-calico.yaml
 tests/delivery/test_chart.py
 tests/dispatch/peer.py
 tests/oci-network/Dockerfile

@@ -4,7 +4,7 @@
 
 ## Отдельный репозиторий
 
-Соберите архив из каталога OpenWitness. Команда создаёт новый файл и сохраняет относительную структуру проекта и GitHub Actions.
+Соберите архив из корня OpenWitness. Команда создаёт новый файл с `Cargo.toml`, `README.md`, исходниками и GitHub Actions в корне архива. Теги до `openwitness-v0.2.1` включительно используют прежний каталог `projects/openwitness/`.
 
 ```sh
 python3 -B scripts/export-public.py --output /tmp/openwitness-source.tar.gz
@@ -37,7 +37,11 @@ python -B tests/delivery/check-kubernetes.py \
 
 Скрипт заменяет каталог на новую неизменяемую версию и подтверждает отзыв ранее допущенного выпуска. Клиент со старым отпечатком получает отказ по ревизии, клиент с новым отпечатком получает `deny` с причиной `revoked_subject`.
 
-С `--probe-image <image>@sha256:<digest>` скрипт также проверяет доступ к Service с двух Pod на одном образе. Разрешённая метка даёт доступ, другая блокируется. Образ пробника должен содержать BusyBox `wget`, а CNI тестового кластера должен применять NetworkPolicy.
+### Проверка NetworkPolicy с Calico
+
+Для отдельного тестового кластера используйте [конфигурацию kind](../tests/delivery/kind-calico.yaml) с отключённым встроенным CNI и двумя узлами. Для прогона на Kubernetes 1.35.8 использован `kindest/node@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0` и манифест Calico v3.33.1 с SHA-256 `3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495`. Дождитесь готовности обоих узлов и DaemonSet `calico-node`, затем выполните команду выше с `--probe-image python@sha256:5789aa194f757888f41fa3d48e14b6feaa1b57c0af0b56fcb1372d6474d3bff0`. [Установка Calico в kind](https://docs.tigera.io/calico/latest/getting-started/kubernetes/kind)
+
+Для проверки между узлами передайте имя управляющего узла kind в `--probe-node`. Если известен digest в представлении выбранного CRI, закрепите его через `--expected-runtime-digest`. Проверка отправляет HTTP-запросы из Pod с разрешённой меткой, Pod с другой меткой и Pod с той же меткой в соседнем namespace. Затем она подтверждает доступность контрольного HTTP-сервиса из обычного Pod и проверяет запрет исходящего запроса из сетевого пространства Gate через эфемерный контейнер. Используйте временный кластер с правом обновления `pods/ephemeralcontainers`. Сценарий удаляет тестовые namespace. [Семантика NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
 
 ## Проверить допуск OCI-образов Pod
 
