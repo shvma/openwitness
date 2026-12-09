@@ -23,6 +23,7 @@ LEGACY = "2025-11-25"
 MUTATION = {"id": "fixture", "label": "approved"}
 STAND_ROLES = ("controller", "writer", "reader")
 CONNECTOR_TOKEN_ENV = "OW_MCP_CONNECTOR_TOKEN"
+SIEM_TOKEN_ENV = "OW_SIEM_FIXTURE_TOKEN"
 
 
 @contextmanager
@@ -58,8 +59,8 @@ def attribution_stand(executable):
 
 
 def fixture_command(arguments, readiness=None, *, role=None, credentials=None, expected_error=None,
-                    connector_token=None):
-    environment = {} if connector_token else None
+                    connector_token=None, siem_token=None):
+    environment = {} if connector_token or siem_token else None
     secrets = [connector_token] if connector_token else []
     if readiness is not None:
         token = readiness[f"{credentials or role}_token"]
@@ -67,6 +68,9 @@ def fixture_command(arguments, readiness=None, *, role=None, credentials=None, e
         secrets.extend(readiness[f"{item}_token"] for item in STAND_ROLES)
     if connector_token:
         environment[CONNECTOR_TOKEN_ENV] = connector_token
+    if siem_token:
+        environment[SIEM_TOKEN_ENV] = siem_token
+        secrets.append(siem_token)
     result = subprocess.run(
         [str(arg) for arg in arguments], env=environment,
         text=True, capture_output=True, timeout=30,
@@ -92,7 +96,7 @@ def create_policy(cli, scratch, output):
 
 class Case:
     def __init__(self, bins, work, name, policy, key, *, protocol=LEGACY, mode="ready", attribution=None,
-                 business_operation=None, connector=None):
+                 business_operation=None, connector=None, response_policy=None, siem=None):
         self.cli = bins / "openwitness"
         self.harness = bins / "ow-harness"
         self.work = work
@@ -100,6 +104,8 @@ class Case:
         self.policy = policy
         self.key = key
         self.connector = connector
+        self.response_policy = response_policy
+        self.siem = siem
         self.protocol = MODERN if connector else protocol
         self.mode = mode
         self.attribution = attribution
@@ -117,6 +123,10 @@ class Case:
         ]
         if self.connector:
             argv += ["--env", CONNECTOR_TOKEN_ENV]
+            if self.siem:
+                argv += ["--env", SIEM_TOKEN_ENV]
+        else:
+            argv += self.protection_arguments(self.response_policy)
         if self.attribution is None:
             return argv + ["--observer", f"fixture-reader={self.peer}"]
         if operation == "run":
@@ -135,12 +145,22 @@ class Case:
 
     def launcher(self, endpoint=None):
         if self.connector:
-            return ["--", self.cli, "mcp-http", "--endpoint", self.connector["endpoint"],
+            args = ["--", self.cli, "mcp-http", "--endpoint", self.connector["endpoint"],
                     "--bearer-token-env", CONNECTOR_TOKEN_ENV]
+            return args + self.protection_arguments(self.connector.get("response_policy"))
         if endpoint:
             return ["--", self.cli, "mcp-http", "--endpoint", endpoint]
         args = ["--", self.peer, "--mode", self.mode]
         return args + (["--modern"] if self.protocol == MODERN else [])
+
+    def protection_arguments(self, pinned):
+        args = []
+        if pinned:
+            path, digest = pinned
+            args += ["--response-policy", path, "--response-policy-sha256", digest]
+        if self.siem:
+            args += ["--siem-endpoint", self.siem["endpoint"], "--siem-bearer-token-env", SIEM_TOKEN_ENV]
+        return args
 
     def plan(self, endpoint=None, *, interface=None):
         path = self.work / "plan.json"
@@ -149,8 +169,9 @@ class Case:
             *self.command("guard-plan", path), "--principal", PRINCIPAL,
             "--dispatch-policy", self.policy, *interface_arguments, *self.launcher(endpoint),
         )
-        if self.connector:
-            fixture_command(command, connector_token=self.connector["token"])
+        if self.connector or self.siem:
+            fixture_command(command, connector_token=self.connector["token"] if self.connector else None,
+                            siem_token=self.siem["token"] if self.siem else None)
         else:
             demo.command(*command)
         [scope] = demo.load(path)["scopes"]
@@ -180,7 +201,8 @@ class Case:
             observations = self.work / "retry-observations.json"
         command = [*self.command("run", observations), "--dispatch", config, *self.launcher(endpoint)]
         fixture_command(command, self.attribution, role="controller", expected_error=expected_error,
-                        connector_token=self.connector["token"] if self.connector else None)
+                        connector_token=self.connector["token"] if self.connector else None,
+                        siem_token=self.siem["token"] if self.siem else None)
         if expected_error is not None:
             demo.require(not observations.exists(), f"{self.name}: failed dispatch published observations")
         if verdict is not None:

@@ -87,7 +87,11 @@ crates/ow-platform/src/incident_bundle_cli.rs
 crates/ow-platform/src/kubernetes.rs
 crates/ow-platform/src/lib.rs
 crates/ow-platform/src/main.rs
+crates/ow-platform/src/mcp_content.rs
 crates/ow-platform/src/mcp_http.rs
+crates/ow-platform/src/mcp_security.rs
+crates/ow-platform/src/mcp_security/sensitive.rs
+crates/ow-platform/src/mcp_security/siem.rs
 crates/ow-platform/src/minimize.rs
 crates/ow-platform/src/oci.rs
 crates/ow-platform/src/oci_cli.rs

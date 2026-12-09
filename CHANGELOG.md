@@ -5,6 +5,22 @@ This file records changes that affect OpenWitness users and operators. Versions 
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
+Apply a shared response policy to managed MCP calls and send policy decisions to a local SIEM collector.
+
+### Added
+
+- Select the scalar fields that a tool may return through native stdio or the local Streamable HTTP adapter. Pin the policy by SHA-256. The HTTP adapter applies it to JSON and SSE responses.
+- Redact or withhold responses containing supported credential, email, phone and payment card patterns in the selected fields.
+- Export versioned events with the policy digest, decision, reason, transport and redaction count to a local HTTP collector. Events exclude tool names, arguments, raw results and detected values.
+
+### Upgrade notes
+
+- The policy and SIEM exporter are opt-in. Issue fresh permits when the measured server or adapter changes, or when enabling or changing the policy or exporter settings.
+- With SIEM export enabled, collector acknowledgement is required before returning the processed result. A withheld or lost response after a write can leave the outcome unknown. Check independent evidence before deciding whether to retry.
+- The collector forwards events to its configured SIEM destination. OpenWitness checks acknowledgement from the local collector.
+
 ## [0.3.0] - 2026-12-07
 
 This pilot release extends Kubernetes admission to Pod specs and suites of signed scenarios, adds a local Rust MCP connector, and makes the Gate easier to observe under load. The source workspace now lives at the repository root.

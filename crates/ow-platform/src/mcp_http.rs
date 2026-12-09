@@ -3,6 +3,7 @@
 use std::{
     future::poll_fn,
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     pin::Pin,
     time::Duration,
 };
@@ -17,7 +18,10 @@ use hyper::{
     header::{self, HeaderValue},
 };
 use hyper_util::rt::TokioIo;
-use ow_platform::parse_json;
+use ow_platform::{
+    mcp_security::{Profile, ResponsePolicy, Siem, Transport, valid_tool_name},
+    parse_json,
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter},
@@ -43,6 +47,18 @@ pub(crate) struct Args {
     /// Environment variable containing an optional bearer token.
     #[arg(long)]
     bearer_token_env: Option<String>,
+    /// Project MCP tool responses onto the public fields in this pinned policy.
+    #[arg(long, requires = "response_policy_sha256")]
+    response_policy: Option<PathBuf>,
+    /// SHA-256 of the exact response policy bytes.
+    #[arg(long, requires = "response_policy")]
+    response_policy_sha256: Option<String>,
+    /// Numeric loopback HTTP collector to receive minimized policy events.
+    #[arg(long, requires = "response_policy")]
+    siem_endpoint: Option<String>,
+    /// Dedicated environment variable containing the SIEM collector bearer token.
+    #[arg(long, requires = "siem_endpoint")]
+    siem_bearer_token_env: Option<String>,
     /// Deadline for each complete HTTP exchange.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=120))]
     timeout_seconds: u64,
@@ -130,14 +146,6 @@ struct Routing<'a> {
     name: Option<&'a str>,
 }
 
-fn valid_tool_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-}
-
 fn routing(request: &Value) -> Result<Routing<'_>> {
     ensure!(request["jsonrpc"] == "2.0", "invalid MCP JSON-RPC version");
     let method = request["method"]
@@ -213,10 +221,17 @@ impl Drop for Connection {
 async fn post(
     endpoint: &Endpoint,
     authorization: Option<&HeaderValue>,
+    policy: Option<&ResponsePolicy>,
+    siem: Option<&Siem>,
     message: &[u8],
 ) -> Result<Value> {
     let input = decode(message)?;
     let route = routing(&input)?;
+    let response_policy = policy.zip(route.name);
+    let audit = siem.map(|siem| (siem, Transport::StreamableHttp));
+    if let Some((policy, name)) = response_policy {
+        policy.check_request(name, audit).await?;
+    }
     let socket = TcpStream::connect(endpoint.address)
         .await
         .context("connect to local MCP endpoint")?;
@@ -253,6 +268,18 @@ async fn post(
         && result["resultType"] != "input_required"
     {
         validate_tool_catalog(result)?;
+    }
+    if let Some((policy, name)) = response_policy {
+        return match response.get("result") {
+            Some(result) => Ok(json!({
+                "jsonrpc": "2.0", "id": route.id,
+                "result": policy.protect(name, result, Profile::Stateless, audit).await?,
+            })),
+            None => Ok(json!({
+                "jsonrpc": "2.0", "id": route.id,
+                "error": policy.protect_error(audit).await?,
+            })),
+        };
     }
     Ok(response)
 }
@@ -438,7 +465,21 @@ async fn read_sse(mut body: Incoming, id: &Value) -> Result<Value> {
 
 pub(crate) fn run(args: Args) -> Result<u8> {
     let endpoint = Endpoint::parse(&args.endpoint)?;
+    let policy = match (args.response_policy, args.response_policy_sha256) {
+        (Some(path), Some(digest)) => Some(ResponsePolicy::load(&path, &digest)?),
+        (None, None) => None,
+        _ => bail!("MCP response policy and SHA-256 must be supplied together"),
+    };
     let authorization = args.bearer_token_env.as_deref().map(bearer).transpose()?;
+    ensure!(
+        args.siem_bearer_token_env.is_none() || args.siem_bearer_token_env != args.bearer_token_env,
+        "MCP endpoint and SIEM collector require distinct bearer settings"
+    );
+    let siem = args
+        .siem_endpoint
+        .as_deref()
+        .map(|url| Siem::new(url, args.siem_bearer_token_env.as_deref()))
+        .transpose()?;
     let duration = Duration::from_secs(args.timeout_seconds);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -461,9 +502,18 @@ pub(crate) fn run(args: Args) -> Result<u8> {
                     count <= MAX_MESSAGE_BYTES && line.ends_with(b"\n"),
                     "MCP stdin line is oversized or incomplete"
                 );
-                let result = timeout(duration, post(&endpoint, authorization.as_ref(), &line))
-                    .await
-                    .context("local MCP HTTP request timed out")??;
+                let result = timeout(
+                    duration,
+                    post(
+                        &endpoint,
+                        authorization.as_ref(),
+                        policy.as_ref(),
+                        siem.as_ref(),
+                        &line,
+                    ),
+                )
+                .await
+                .context("local MCP HTTP request timed out")??;
                 let mut response = serde_json::to_vec(&result).context("serialize MCP response")?;
                 response.push(b'\n');
                 ensure!(
@@ -626,7 +676,7 @@ mod tests {
             .await?;
             let result = timeout(
                 Duration::from_secs(2),
-                post(&endpoint, None, &serde_json::to_vec(&list)?),
+                post(&endpoint, None, None, None, &serde_json::to_vec(&list)?),
             )
             .await?;
             match rejection {
@@ -657,6 +707,8 @@ mod tests {
             post(
                 &endpoint,
                 Some(&HeaderValue::from_static("Bearer synthetic-token")),
+                None,
+                None,
                 &serde_json::to_vec(&call())?,
             ),
         )
@@ -693,7 +745,7 @@ mod tests {
         .await?;
         let result = timeout(
             Duration::from_secs(2),
-            post(&endpoint, None, &serde_json::to_vec(&call())?),
+            post(&endpoint, None, None, None, &serde_json::to_vec(&call())?),
         )
         .await??;
         assert_eq!(result["id"], 7);
@@ -726,9 +778,12 @@ mod tests {
                 call(),
             )
             .await?;
-            let error = timeout(Duration::from_secs(2), post(&endpoint, None, &bytes))
-                .await?
-                .unwrap_err();
+            let error = timeout(
+                Duration::from_secs(2),
+                post(&endpoint, None, None, None, &bytes),
+            )
+            .await?
+            .unwrap_err();
             assert!(error.to_string().contains(problem), "{error}");
         }
         Ok(())
@@ -742,6 +797,197 @@ mod tests {
         let sanitized = terminal(original, &json!(7), StatusCode::BAD_REQUEST)?;
         assert_eq!(sanitized["error"]["code"], -32020);
         assert!(!sanitized.to_string().contains("synthetic sensitive"));
+        Ok(())
+    }
+
+    fn response_policy(raw: &str) -> Result<ResponsePolicy> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), raw)?;
+        ResponsePolicy::load(file.path(), &ow_core::interface::sha256_hex(raw.as_bytes()))
+    }
+
+    #[test]
+    fn response_policy_requires_an_exact_pin_and_strict_bounded_schema() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let valid = r#"{"schema":"openwitness.mcp-response-policy/v1",
+            "tools":{"write_draft":{"public_fields":["status"]}}}"#;
+        std::fs::write(file.path(), valid)?;
+        assert!(ResponsePolicy::load(file.path(), &"a".repeat(64)).is_err());
+        assert!(response_policy(valid).is_ok());
+        for invalid in [
+            valid.replace(r#""status""#, r#""status","status""#),
+            valid.replace(r#""status""#, r#""nested/status""#),
+            valid.replace(
+                r#""public_fields":"#,
+                r#""extra":"fixture","public_fields":"#,
+            ),
+            valid.replace(
+                r#""public_fields":"#,
+                r#""public_fields":[],"public_fields":"#,
+            ),
+            valid.replace("v1", "v2"),
+            format!("{}{}", valid, " ".repeat(64 * 1024)),
+        ] {
+            assert!(response_policy(&invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sensitive_data_policy_requires_an_explicit_mode_and_distinct_known_detectors() {
+        let configured = |sensitive_data| {
+            response_policy(
+                &json!({
+                    "schema": "openwitness.mcp-response-policy/v1",
+                    "tools": {"write_draft": {"public_fields": ["status"]}},
+                    "sensitive_data": sensitive_data,
+                })
+                .to_string(),
+            )
+        };
+        assert!(configured(json!({"mode":"redact","detectors":["email"]})).is_ok());
+        for invalid in [
+            json!(null),
+            json!({"mode":"pass","detectors":["email"]}),
+            json!({"mode":"block","detectors":[]}),
+            json!({"mode":"block","detectors":["email","email"]}),
+            json!({"mode":"block","detectors":["unexpected"]}),
+            json!({"mode":"block","detectors":["email"],"ignore":true}),
+        ] {
+            assert!(configured(invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn applies_one_projection_to_json_and_sse_and_does_not_send_unknown_tools() -> Result<()>
+    {
+        let policy = response_policy(
+            r#"{"schema":"openwitness.mcp-response-policy/v1",
+                "tools":{"write_draft":{"public_fields":["status","revision"]}}}"#,
+        )?;
+        let raw = json!({
+            "jsonrpc": "2.0", "id": 7, "extra": "synthetic-private",
+            "result": {
+                "resultType": "complete",
+                "structuredContent": {"status": "written", "revision": 4, "private": "synthetic-private"},
+                "content": [{"type": "text", "text": "synthetic-private"}],
+                "_meta": {"private": "synthetic-private"},
+            },
+        });
+        for (media, body) in [
+            ("application/json", raw.to_string()),
+            ("text/event-stream", format!("data: {raw}\n\n")),
+        ] {
+            let (endpoint, received) = fixture(
+                Response::builder()
+                    .header(header::CONTENT_TYPE, media)
+                    .body(Body::from(body))?,
+                call(),
+            )
+            .await?;
+            let result = timeout(
+                Duration::from_secs(2),
+                post(
+                    &endpoint,
+                    None,
+                    Some(&policy),
+                    None,
+                    &serde_json::to_vec(&call())?,
+                ),
+            )
+            .await??;
+            received.await?;
+            let expected = json!({"status": "written", "revision": 4});
+            assert_eq!(result["result"]["structuredContent"], expected);
+            assert_eq!(
+                decode(
+                    result["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .as_bytes()
+                )?,
+                expected
+            );
+            assert!(!result.to_string().contains("synthetic-private"));
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = Endpoint::parse(&format!("http://{}/mcp", listener.local_addr()?))?;
+        let mut unknown = call();
+        unknown["params"]["name"] = json!("unconfigured");
+        let error = timeout(
+            Duration::from_secs(2),
+            post(
+                &endpoint,
+                None,
+                Some(&policy),
+                None,
+                &serde_json::to_vec(&unknown)?,
+            ),
+        )
+        .await?
+        .unwrap_err();
+        assert!(error.to_string().contains("not covered"));
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn protected_results_preserve_failure_without_private_payloads() -> Result<()> {
+        let policy = response_policy(
+            r#"{"schema":"openwitness.mcp-response-policy/v1",
+                "tools":{"write_draft":{"public_fields":["status"]}}}"#,
+        )?;
+        let id = json!(7);
+        let mut raw = json!({"jsonrpc":"2.0", "id":7, "result":{
+            "resultType":"complete", "content":[], "structuredContent":{"status":{"private":"x"}}
+        }});
+        assert!(
+            policy
+                .protect("write_draft", &raw["result"], Profile::Stateless, None)
+                .await
+                .is_err()
+        );
+        raw["result"]["structuredContent"]["status"] = json!("written");
+        raw["result"]["content"] = json!([{"type":"text"}]);
+        assert!(
+            policy
+                .protect("write_draft", &raw["result"], Profile::Stateless, None)
+                .await
+                .is_err()
+        );
+        raw["result"]["content"] = json!([]);
+        raw["result"]["resultType"] = json!("input_required");
+        assert!(
+            policy
+                .protect("write_draft", &raw["result"], Profile::Stateless, None)
+                .await
+                .is_err()
+        );
+        raw["result"]["resultType"] = json!("complete");
+        raw["result"]["isError"] = json!(true);
+        raw["result"]["content"] = json!([{"type":"text", "text":"private-error"}]);
+        let result = policy
+            .protect("write_draft", &raw["result"], Profile::Stateless, None)
+            .await?;
+        assert_eq!(result["isError"], true);
+        assert!(result.get("structuredContent").is_none());
+        assert!(!result.to_string().contains("private-error"));
+
+        let error = json!({"jsonrpc":"2.0", "id":7, "error":{
+            "code":-32042, "message":"private-protocol-error"
+        }});
+        assert!(
+            terminal(error, &id, StatusCode::BAD_REQUEST)?
+                .get("error")
+                .is_some()
+        );
+        let error = policy.protect_error(None).await?;
+        assert_eq!(error["code"], -32000);
+        assert!(!error.to_string().contains("private-protocol-error"));
         Ok(())
     }
 }

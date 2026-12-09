@@ -310,6 +310,11 @@ jobs:
           fi
           python3 scripts/release.py notes --tag "$GITHUB_REF_NAME" > "$RUNNER_TEMP/openwitness-release-notes.md"
           check_release_tag || exit 1
+          existing_release_tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')" || exit 1
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$existing_release_tags"; then
+            echo "A release or draft already exists for $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
           release_image="$IMAGE:$GITHUB_REF_NAME"
           docker buildx imagetools create --tag "$release_image" "$IMAGE@$DIGEST"
           release_digest="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$release_image" | jq -er .)"

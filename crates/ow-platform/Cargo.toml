@@ -16,6 +16,8 @@ ow-admission = { path = "../ow-admission" }
 ow-core = { path = "../ow-core" }
 serde.workspace = true
 serde_json.workspace = true
+regex = "=1.13.2"
+getrandom = "=0.4.3"
 sha2.workspace = true
 subtle = "=2.6.1"
 zeroize = "=1.9.0"

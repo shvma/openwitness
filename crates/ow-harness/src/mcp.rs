@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use jsonschema::{Draft, PatternOptions, Validator};
 use ow_core::effects::parse_exact_json;
 use ow_core::interface::{canonical_tools, interface_hash, sha256_hex};
-use ow_platform::read_file_limited;
+use ow_platform::{mcp_content::valid_content, read_file_limited};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -213,10 +213,7 @@ fn compile_schema(tool: &str, field: &str, schema: &Value, object_root: bool) ->
 }
 
 fn tool_result_succeeded(result: &Value, protocol: Protocol) -> bool {
-    result
-        .get("content")
-        .and_then(Value::as_array)
-        .is_some_and(|blocks| blocks.iter().all(valid_content_block))
+    valid_content(result)
         && (protocol == Protocol::Stateless
             || result.get("structuredContent").is_none_or(Value::is_object))
         && result.get("_meta").is_none_or(Value::is_object)
@@ -245,37 +242,13 @@ fn validate_stateless_result(method: &str, result: &Value) -> Result<()> {
     Ok(())
 }
 
-fn valid_content_block(block: &Value) -> bool {
-    if !block.get("annotations").is_none_or(Value::is_object)
-        || !block.get("_meta").is_none_or(Value::is_object)
-    {
-        return false;
-    }
-    match block.get("type").and_then(Value::as_str) {
-        Some("text") => block["text"].is_string(),
-        Some("image" | "audio") => block["data"].is_string() && block["mimeType"].is_string(),
-        Some("resource_link") => block["uri"].is_string() && block["name"].is_string(),
-        Some("resource") => {
-            let resource = &block["resource"];
-            let text = resource.get("text");
-            let blob = resource.get("blob");
-            resource["uri"].is_string()
-                && (text.is_some() || blob.is_some())
-                && text.is_none_or(Value::is_string)
-                && blob.is_none_or(Value::is_string)
-                && resource.get("mimeType").is_none_or(Value::is_string)
-                && resource.get("_meta").is_none_or(Value::is_object)
-        }
-        _ => false,
-    }
-}
-
 pub struct Client {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     deadline: Duration,
     protocol: Protocol,
+    protected: bool,
     next_id: u64,
     server_request_ids: BTreeSet<String>,
 }
@@ -287,6 +260,7 @@ impl Client {
         environment: &BTreeMap<String, String>,
         deadline: Duration,
         protocol: Protocol,
+        protected: bool,
     ) -> Result<Self> {
         let mut child = Command::new(executable)
             .args(args)
@@ -306,6 +280,7 @@ impl Client {
             output,
             deadline,
             protocol,
+            protected,
             next_id: 1,
             server_request_ids: BTreeSet::new(),
         })
@@ -428,7 +403,7 @@ impl Client {
         self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
         for _ in 0..MAX_SIDE_MESSAGES {
-            let line = read_json_line(&mut self.output)
+            let line = read_peer_message(&mut self.output, self.protected)
                 .await?
                 .context("MCP server closed its stdout")?;
             ensure!(line["jsonrpc"] == "2.0", "invalid JSON-RPC version");
@@ -523,6 +498,19 @@ pub async fn read_json_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<
         .await?
         .map(|line| parse_exact_json(std::str::from_utf8(&line)?))
         .transpose()
+}
+
+async fn read_peer_message(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    protected: bool,
+) -> Result<Option<Value>> {
+    read_json_line(reader).await.map_err(|error| {
+        if protected {
+            anyhow::anyhow!("invalid MCP stdout frame")
+        } else {
+            error
+        }
+    })
 }
 
 pub async fn read_bounded_line(
@@ -657,5 +645,15 @@ mod tests {
             Some(json!({"id":2}))
         );
         assert_eq!(read_json_line(&mut reader).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn protected_peer_frame_errors_do_not_echo_keys() {
+        let frame = b"{\"fixture@example.test\":1,\"fixture@example.test\":2}\n";
+        let mut protected = &frame[..];
+        let error = read_peer_message(&mut protected, true).await.unwrap_err();
+        assert_eq!(error.to_string(), "invalid MCP stdout frame");
+        let mut unprotected = &frame[..];
+        assert!(read_peer_message(&mut unprotected, false).await.is_err());
     }
 }
