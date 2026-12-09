@@ -15,6 +15,7 @@ use observer::{Observer, read_environment, start_stand};
 use ow_core::effects::{EvidenceState, Phase, Snapshot, parse_exact_json};
 use ow_core::interface::sha256_hex;
 use ow_platform::dispatch::{BusinessOperation, Outcome, StandTarget};
+use ow_platform::mcp_security::{Profile, ResponsePolicy, Siem, Transport};
 use ow_platform::{digest_file, read_file_limited, release::unix_time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -53,6 +54,9 @@ Loopback attribution with guard-plan and guarded run:
     Run reads OW_STAND_CONTROLLER_TOKEN without forwarding it to the MCP process.
     For one idempotent PostgreSQL-backed call, use all three options:
     --operation-tenant TENANT --operation-id ID --operation-source SOURCE_ID
+Protected native stdio with run, plan and guard-plan:
+    --response-policy FILE --response-policy-sha256 HEX
+    [--siem-endpoint URL] [--siem-bearer-token-env NAME]
 ow-harness check-attribution --store DIR --run-id ID --call-id ID
     --attribution-stand ADDRESS --attribution-epoch EPOCH
     Reads OW_STAND_READER_TOKEN and emits a JSON report to stdout.
@@ -132,6 +136,8 @@ struct Plan {
     stand: Option<Child>,
     attribution_stand: Option<StandTarget>,
     business_operation: Option<BusinessOperation>,
+    response_policy: Option<ResponsePolicy>,
+    siem: Option<Siem>,
 }
 
 struct DemoInputs {
@@ -437,6 +443,14 @@ impl Options {
                 }
                 "output" | "scenario" => options.put(name, value)?,
                 "mcp-protocol" if stdio => options.put(name, value)?,
+                "response-policy"
+                | "response-policy-sha256"
+                | "siem-endpoint"
+                | "siem-bearer-token-env"
+                    if matches!(options.mode.as_str(), "plan" | "guard-plan" | "run") =>
+                {
+                    options.put(name, value)?
+                }
                 "dispatch" if options.mode == "run" => options.put(name, value)?,
                 "attribution-stand" | "attribution-epoch" | "operation-tenant" | "operation-id"
                 | "operation-source"
@@ -529,6 +543,7 @@ impl Options {
             }
         }
         options.validate_docker_transport()?;
+        options.validate_response_protection()?;
         if options.flags.contains_key("observer-env-stdin") {
             ensure!(
                 options.flags.contains_key("docker-socket"),
@@ -581,6 +596,33 @@ impl Options {
                         .bytes()
                         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
                 "--docker-container-id requires a full lowercase hexadecimal container ID"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_response_protection(&self) -> Result<()> {
+        let policy = self.flags.contains_key("response-policy");
+        let digest = self.flags.contains_key("response-policy-sha256");
+        let endpoint = self.flags.contains_key("siem-endpoint");
+        ensure!(
+            policy == digest,
+            "--response-policy and --response-policy-sha256 are both required"
+        );
+        ensure!(
+            !endpoint || policy,
+            "--siem-endpoint requires --response-policy"
+        );
+        ensure!(
+            !policy || !self.flags.contains_key("docker-socket"),
+            "response policy requires native MCP stdio"
+        );
+        if let Some(name) = self.flags.get("siem-bearer-token-env") {
+            ensure!(endpoint, "--siem-bearer-token-env requires --siem-endpoint");
+            ensure!(
+                !self.environment.contains_key(name)
+                    && !self.observer_environment.contains_key(name),
+                "SIEM bearer token cannot be forwarded to a subprocess"
             );
         }
         Ok(())
@@ -882,6 +924,34 @@ impl Plan {
             );
             config["business_operation"] = serde_json::to_value(operation)?;
         }
+        let response_policy = if let Some(path) = options.flags.get("response-policy") {
+            let path = input_path(path)?;
+            let digest = options.required("response-policy-sha256")?;
+            let policy = ResponsePolicy::load(&path, digest)?;
+            inputs.insert(path);
+            config["response_policy_sha256"] = json!(digest);
+            Some(policy)
+        } else {
+            None
+        };
+        let siem = if let Some(url) = options.flags.get("siem-endpoint") {
+            let bearer_env = options.flags.get("siem-bearer-token-env");
+            let siem = Siem::new(url, bearer_env.map(String::as_str))?;
+            config["response_siem"] = json!({"endpoint": url, "bearer_token_env": bearer_env});
+            Some(siem)
+        } else {
+            None
+        };
+        if let Some(policy) = &response_policy {
+            for step in &scenario.steps {
+                if options.mode == "run" {
+                    let audit = siem.as_ref().map(|sink| (sink, Transport::Stdio));
+                    policy.check_request(&step.tool, audit).await?;
+                } else {
+                    policy.check_tool(&step.tool)?;
+                }
+            }
+        }
         inputs.extend(measured.keys().cloned());
         Ok(Self {
             protocol,
@@ -898,6 +968,8 @@ impl Plan {
             stand,
             attribution_stand,
             business_operation: options.business_operation.clone(),
+            response_policy,
+            siem,
         })
     }
 
@@ -977,9 +1049,28 @@ impl Plan {
             &self.environment,
             deadline,
             self.protocol,
+            self.response_policy.is_some(),
         )?;
         client.initialize().await?;
         Ok(client)
+    }
+
+    async fn protect_response(&self, tool: &str, response: Result<Response>) -> Result<Response> {
+        let response = response?;
+        let Some(policy) = &self.response_policy else {
+            return Ok(response);
+        };
+        let audit = self.siem.as_ref().map(|siem| (siem, Transport::Stdio));
+        let profile = match self.protocol {
+            Protocol::Legacy => Profile::Legacy,
+            Protocol::Stateless => Profile::Stateless,
+        };
+        match response {
+            Response::Result(result) => Ok(Response::Result(
+                policy.protect(tool, &result, profile, audit).await?,
+            )),
+            Response::Error(_) => Ok(Response::Error(policy.protect_error(audit).await?)),
+        }
     }
 
     fn validate_schemas(
@@ -1127,8 +1218,19 @@ impl Plan {
             } else {
                 None
             };
+            let started_at = Instant::now();
             let response = client.request("tools/call", params).await;
             let received_at = Instant::now();
+            let response = if self.response_policy.is_some() {
+                timeout_at(
+                    started_at + timing.operation_timeout,
+                    self.protect_response(&step.tool, response),
+                )
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("MCP response protection timed out")))
+            } else {
+                response
+            };
             let recorded = response.and_then(|response| {
                 let result = match response {
                     Response::Result(result) => {

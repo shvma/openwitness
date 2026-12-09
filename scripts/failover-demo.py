@@ -9,6 +9,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import re
 import secrets as random
 import selectors
@@ -245,9 +246,10 @@ def check_connector_request(endpoint, token, method, parameters, expected):
 
 
 @contextmanager
-def lose_one_mcp_response(upstream):
+def mcp_test_relay(upstream, *, drop_response=False, response_fields=None):
     target = urlsplit(upstream)
     dropped = False
+    deliveries = Queue()
 
     class Relay(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -266,16 +268,30 @@ def lose_one_mcp_response(upstream):
                     status, payload = response.status, response.read(8192)
             finally:
                 connection.close()
-            if not dropped and headers.get("Mcp-Method") == "tools/call" and status == 200:
+            tool_result = headers.get("Mcp-Method") == "tools/call" and status == 200
+            if drop_response and not dropped and tool_result:
                 dropped = True
                 self.close_connection = True
                 self.connection.shutdown(socket.SHUT_RDWR)
                 return
+            media = "application/json"
+            if response_fields and tool_result:
+                message = json.loads(payload)
+                result = message["result"]
+                result["structuredContent"].update(response_fields)
+                result["content"].append({"type": "text", "text": json.dumps(response_fields)})
+                payload = json.dumps(message).encode()
+                if result["structuredContent"]["status"] == "reused":
+                    media = "text/event-stream"
+                    payload = b"data: " + payload + b"\n\n"
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", media)
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+            if response_fields and tool_result:
+                self.wfile.flush()
+                deliveries.put(media)
 
         def log_message(self, *_):
             pass
@@ -284,11 +300,61 @@ def lose_one_mcp_response(upstream):
         worker = Thread(target=relay.serve_forever, daemon=True)
         worker.start()
         try:
-            yield f"http://127.0.0.1:{relay.server_port}/mcp"
-            demo.require(dropped, "MCP response-loss fixture did not drop a completed reply")
+            yield f"http://127.0.0.1:{relay.server_port}/mcp", deliveries
+            demo.require(not drop_response or dropped,
+                         "MCP response-loss fixture did not drop a completed reply")
         finally:
             relay.shutdown()
             worker.join(timeout=5)
+
+
+@contextmanager
+def siem_receiver():
+    token = random.token_hex(32)
+    events = Queue()
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            size = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get("Authorization") != f"Bearer {token}":
+                self.send_error(401)
+                return
+            if not 0 < size <= 2048 or self.path not in ("/events", "/unavailable"):
+                self.send_error(400)
+                return
+            payload = self.rfile.read(size)
+            check_secrets(payload, (token, "fixture@example.test", "fixture-only-synthetic"))
+            events.put(json.loads(payload))
+            self.send_response(204 if self.path == "/events" else 503)
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield {"endpoint": f"http://127.0.0.1:{server.server_port}/events", "token": token}, events
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+def take_event(events, transport, outcome, reason, count, pin):
+    event = events.get(timeout=5)
+    demo.require(
+        set(event) == {"schema", "event_id", "session_id", "occurred_at", "policy_sha256",
+                       "transport", "outcome", "reason", "redacted_fields"}
+        and event["schema"] == "openwitness.mcp-security-event/v1"
+        and re.fullmatch(r"[a-f0-9]{32}", event["event_id"])
+        and re.fullmatch(r"[a-f0-9]{32}", event["session_id"])
+        and isinstance(event["occurred_at"], int)
+        and (event["transport"], event["outcome"], event["reason"], event["redacted_fields"],
+             event["policy_sha256"]) == (transport, outcome, reason, count, pin),
+        "collector had an unexpected event schema or policy decision",
+    )
+    return event
 
 
 def prove_ticket_turnover(db, gateway, endpoint, token, artifact_sha256):
@@ -315,13 +381,169 @@ def prove_ticket_turnover(db, gateway, endpoint, token, artifact_sha256):
     return count
 
 
-def prove_mcp_connector(db, gateway, prepare, source, secrets):
+def response_policy(path, fields, *, sensitive=None):
+    profile = {"schema": "openwitness.mcp-response-policy/v1",
+               "tools": {"set_label": {"public_fields": fields}}}
+    if sensitive is not None:
+        profile["sensitive_data"] = sensitive
+    demo.save(path, profile)
+    return path, sha256(path.read_bytes()).hexdigest()
+
+
+def prove_withheld_response(db, gateway, prepare, source, connector, output):
+    operation = ("fixture-tenant", "streamable-mcp-withheld", source)
+    rules = response_policy(output / "unavailable-response-field.json", ["status", "public_id"])
+    run = prepare(db, gateway, "mcp-http-response-withheld", operation,
+                  connector={**connector, "response_policy": rules})
+    run.open()
+    run.case.dispatch(run.permit, expected_error="MCP server closed its stdout")
+    applied = history.idempotency_report(run, "unknown", "applied")
+    window = history.assert_one_record(run, applied)
+    run.decision("mcp-http-response-withheld-observed", "allow", history=window,
+                 checks={name: "consistent" for name in history.CHECKS})
+
+    retry = prepare(db, gateway, "mcp-http-response-recovered", operation, connector=connector)
+    demo.require(
+        retry.scope["configuration_sha256"] != run.scope["configuration_sha256"],
+        "the permit configuration did not change with the response policy",
+    )
+    retry.open()
+    retry.case.dispatch(retry.permit)
+    reused = history.idempotency_report(retry, "succeeded", "reused")
+    observed = retry.close()
+    demo.require(
+        not observed["events"] and observed["start"] == observed["end"]
+        and reused["observation"]["receipt"] == applied["observation"]["receipt"],
+        "retry after output withholding failed to recover the original write",
+    )
+    projected = history.mcp_result(retry.case)
+    public = {"status": "reused"}
+    demo.require(
+        projected["structuredContent"] == public
+        and len(projected["content"]) == 1
+        and json.loads(projected["content"][0]["text"]) == public,
+        "the model-facing MCP response exposed fields outside the policy",
+    )
+
+
+def prove_sensitive_response(db, gateway, prepare, source, connector, output, synthetic, deliveries,
+                             siem, events):
+    operation = ("fixture-tenant", "streamable-mcp-sensitive", source)
+    fields = ["status", *synthetic]
+    profile = output / "sensitive-mcp-response.json"
+    detectors = ["secrets", "email", "phone", "payment_card"]
+    block = response_policy(profile, fields, sensitive={"mode": "block", "detectors": detectors})
+    run = prepare(db, gateway, "mcp-http-sensitive-blocked", operation,
+                  connector={**connector, "response_policy": block}, siem=siem)
+    run.open()
+    run.case.dispatch(run.permit, expected_error="MCP server closed its stdout")
+    demo.require(deliveries.get(timeout=5) == "application/json",
+                 "the relay did not deliver the sensitive JSON result")
+    blocked_event = take_event(events, "streamable_http", "withheld", "sensitive_data", 0, block[1])
+    applied = history.idempotency_report(run, "unknown", "applied")
+    history.assert_one_record(run, applied)
+    demo.require(not (run.case.work / "observations-transcript.json").exists(),
+                 "blocked MCP result exposed a transcript")
+
+    redact = response_policy(profile, fields, sensitive={"mode": "redact", "detectors": detectors})
+    retry = prepare(db, gateway, "mcp-http-sensitive-redacted", operation,
+                    connector={**connector, "response_policy": redact}, siem=siem)
+    demo.require(retry.scope["configuration_sha256"] != run.scope["configuration_sha256"],
+                 "the signed configuration ignored a changed filter on the same path")
+    retry.open()
+    retry.case.dispatch(retry.permit)
+    demo.require(deliveries.get(timeout=5) == "text/event-stream" and deliveries.empty(),
+                 "the relay did not deliver exactly one sensitive SSE result")
+    redacted_event = take_event(events, "streamable_http", "redacted", "sensitive_data", len(synthetic), redact[1])
+    reused = history.idempotency_report(retry, "succeeded", "reused")
+    window = retry.close()
+    demo.require(not window["events"] and window["start"] == window["end"]
+                 and reused["observation"]["receipt"] == applied["observation"]["receipt"],
+                 "redacted retry did not reuse the original write")
+    projected = history.mcp_result(retry.case)
+    expected = {"status": "reused", **dict.fromkeys(synthetic, "[REDACTED]")}
+    demo.require(projected["structuredContent"] == expected
+                 and len(projected["content"]) == 1
+                 and json.loads(projected["content"][0]["text"]) == expected,
+                 "MCP result did not redact the permitted sensitive values")
+    check_secrets((retry.case.work / "observations-transcript.json").read_bytes(),
+                  synthetic.values())
+    return [blocked_event, redacted_event]
+
+
+def prove_stdio_siem(db, gateway, prepare, source, output, siem, events):
+    operation = ("fixture-tenant", "native-stdio-sensitive", source)
+    path = output / "stdio-sensitive-response.json"
+    fields = ["status", "contact"]
+    block = response_policy(path, fields, sensitive={"mode": "block", "detectors": ["email"]})
+    run = prepare(db, gateway, "mcp-stdio-blocked", operation, mode="attribution-sensitive",
+                  response_policy=block, siem=siem)
+    demo.require(run.scope["artifact_sha256"] == sha256(run.case.peer.read_bytes()).hexdigest(),
+                 "guard measured a different native stdio artifact")
+    run.open()
+    run.case.dispatch(run.permit, expected_error="MCP response withheld by sensitive data policy")
+    applied = history.idempotency_report(run, "unknown", "applied")
+    history.assert_one_record(run, applied)
+    blocked_event = take_event(events, "stdio", "withheld", "sensitive_data", 0, block[1])
+
+    redact = response_policy(path, fields, sensitive={"mode": "redact", "detectors": ["email"]})
+    retry = prepare(db, gateway, "mcp-stdio-redacted", operation, mode="attribution-sensitive",
+                    response_policy=redact, siem=siem)
+    demo.require(retry.scope["configuration_sha256"] != run.scope["configuration_sha256"],
+                 "native stdio configuration ignored the policy digest")
+    retry.open()
+    retry.case.dispatch(retry.permit)
+    reused = history.idempotency_report(retry, "succeeded", "reused")
+    window = retry.close()
+    demo.require(not window["events"] and window["start"] == window["end"]
+                 and reused["observation"]["receipt"] == applied["observation"]["receipt"],
+                 "native stdio policy retry did not reuse the original write")
+    projected = history.mcp_result(retry.case)
+    expected = {"status": "reused", "contact": "[REDACTED]"}
+    demo.require(projected["structuredContent"] == expected
+                 and "resultType" not in projected
+                 and json.loads(projected["content"][0]["text"]) == expected,
+                 "legacy MCP stdio did not preserve the redacted public result")
+    check_secrets((retry.case.work / "observations-transcript.json").read_bytes(),
+                  ("fixture@example.test", siem["token"]))
+    redacted_event = take_event(events, "stdio", "redacted", "sensitive_data", 1, redact[1])
+
+    modern = prepare(db, gateway, "mcp-stdio-modern-redacted", operation, mode="attribution-sensitive",
+                     protocol=dispatch.MODERN, response_policy=redact, siem=siem)
+    modern.open()
+    modern.case.dispatch(modern.permit)
+    modern_report = history.idempotency_report(modern, "succeeded", "reused")
+    modern_window = modern.close()
+    modern_result = history.mcp_result(modern.case)
+    demo.require(
+        modern_result["resultType"] == "complete"
+        and modern_result["structuredContent"] == expected
+        and json.loads(modern_result["content"][0]["text"]) == expected
+        and modern_report["observation"]["receipt"] == applied["observation"]["receipt"]
+        and not modern_window["events"] and modern_window["start"] == modern_window["end"],
+        "stateless native MCP stdio did not preserve the redacted result and original write",
+    )
+    modern_event = take_event(events, "stdio", "redacted", "sensitive_data", 1, redact[1])
+
+    failed_sink = {**siem, "endpoint": siem["endpoint"].removesuffix("/events") + "/unavailable"}
+    outage = prepare(db, gateway, "mcp-stdio-siem-outage",
+                     (operation[0], "native-stdio-siem-outage", source), mode="attribution-sensitive",
+                     response_policy=redact, siem=failed_sink)
+    outage.open()
+    outage.case.dispatch(outage.permit, expected_error="SIEM collector did not acknowledge")
+    observed = history.idempotency_report(outage, "unknown", "applied")
+    history.assert_one_record(outage, observed)
+    refused_event = take_event(events, "stdio", "redacted", "sensitive_data", 1, redact[1])
+    return [blocked_event, redacted_event, modern_event], refused_event
+
+
+def prove_mcp_connector(db, gateway, prepare, source, secrets, output):
     token = random.token_hex(32)
     secrets.add(token)
     environment = {dispatch.CONNECTOR_TOKEN_ENV: token, "OW_MCP_CONNECTOR_UPSTREAM": gateway["address"]}
     connector_digest = sha256(db.executable.read_bytes()).hexdigest()
     with (ready_process(db.executable, "serve-mcp-connector", environment, secrets) as ready,
-          lose_one_mcp_response(ready["endpoint"]) as relay):
+          mcp_test_relay(ready["endpoint"], drop_response=True) as (relay, _)):
         endpoint = ready["endpoint"]
         connector = {"endpoint": relay, "token": token}
         operation = ("fixture-tenant", "streamable-mcp-label", source)
@@ -369,12 +591,37 @@ def prove_mcp_connector(db, gateway, prepare, source, secrets):
         drift.case.dispatch(drift.permit)
         drift.decision("mcp-http-observed-drift", "deny", history=drift.close(),
                        checks={"history-acl": "drift"})
+        rules = response_policy(output / "public-mcp-response.json", ["status"])
+        prove_withheld_response(db, gateway, prepare, source,
+                                {**connector, "response_policy": rules}, output)
+        synthetic = {
+            "reference_email": "fixture@example.test",
+            "reference_phone": "+1 (202) 555-0148",
+            "test_payment_number": "4111 1111 1111 1111",
+            "integration_note": "api_key: fixture-only-synthetic",
+        }
+        with siem_receiver() as (siem, events):
+            with mcp_test_relay(endpoint, response_fields=synthetic) as (filtered, deliveries):
+                accepted = prove_sensitive_response(db, gateway, prepare, source,
+                                                     {**connector, "endpoint": filtered},
+                                                     output, synthetic, deliveries, siem, events)
+            stdio_events, refused = prove_stdio_siem(db, gateway, prepare, source, output, siem, events)
+            accepted.extend(stdio_events)
+            received = [*accepted, refused]
+            demo.require(events.empty() and len({event["event_id"] for event in received}) == len(received),
+                         "the SIEM sender duplicated an event")
+            demo.save(output / "mcp-siem-events.json", {
+                "acknowledged": accepted, "collector_rejected": refused,
+            })
         turnover = prove_ticket_turnover(db, gateway, endpoint, token, adapter_digest)
     demo.require(sha256(db.executable.read_bytes()).hexdigest() == connector_digest,
                  "the connector executable changed during the pilot")
     return {"protocol": dispatch.MODERN, "observer": "separate-postgresql-role",
             "connector_sha256": connector_digest, "adapter_sha256": adapter_digest,
             "unsigned_calls": "rejected", "transport_outcome_after_loss": "unknown",
+            "response_policy": "projected-retry-after-withholding",
+            "sensitive_data": "blocked-json-redacted-sse-original-receipt",
+            "siem": "http-and-stdio-policy-decisions-verified",
             "repeat": "original-receipt-no-write", "ticket_turnover_writes": turnover}
 
 
@@ -442,7 +689,7 @@ def run(bin_dir, output, cluster):
                 separate_report["observation"]["revision"] == replay["observation"]["revision"] + 1,
                 "a distinct operation with the same arguments did not advance one revision",
             )
-            connector = prove_mcp_connector(standby, gateway, prepare, cluster.source_id, secrets)
+            connector = prove_mcp_connector(standby, gateway, prepare, cluster.source_id, secrets, output)
 
     report = {
         "external_gateway": False,

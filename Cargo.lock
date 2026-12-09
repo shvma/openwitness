@@ -992,7 +992,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "ow-admission"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "ow-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "ow-fixture"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "ow-stand",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "ow-harness"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "jsonschema",
@@ -1043,16 +1043,18 @@ dependencies = [
 
 [[package]]
 name = "ow-platform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "getrandom 0.4.3",
  "hyper",
  "hyper-util",
  "libc",
  "ow-admission",
  "ow-core",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
@@ -1064,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "ow-sensor"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "libbpf-rs",
@@ -1075,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "ow-stand"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",

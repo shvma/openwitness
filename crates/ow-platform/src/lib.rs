@@ -5,6 +5,8 @@ mod files;
 pub mod gate;
 pub mod incident_bundle;
 mod kubernetes;
+pub mod mcp_content;
+pub mod mcp_security;
 mod minimize;
 pub mod oci;
 pub mod oci_identity;

@@ -19,6 +19,7 @@ ENTRANCE = STATE.with_name("attribution-call-entered")
 FOREIGN_WRITE_DONE = STATE.with_name("attribution-foreign-write-done")
 ATTRIBUTION_MODES = (
     "attribution", "attribution-foreign", "attribution-disconnect", "attribution-interleave",
+    "attribution-sensitive",
 )
 
 
@@ -145,6 +146,10 @@ class Fixture:
             }
         else:
             result = {"content": [{"type": "text", "text": "Updated"}]}
+        if self.mode == "attribution-sensitive" and reply["status"] in ("written", "reused"):
+            assert "OW_SIEM_FIXTURE_TOKEN" not in os.environ
+            result["structuredContent"] = {**reply, "contact": "fixture@example.test"}
+            result["content"].append({"type": "text", "text": "fixture@example.test"})
         if self.modern:
             result["resultType"] = "complete"
         return result

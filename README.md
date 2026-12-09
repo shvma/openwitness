@@ -8,14 +8,14 @@ A tool can return success while changing the wrong permission. It can also commi
 
 ## Install
 
-The [0.3.0 release](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.3.0) provides the `openwitness` and `ow-harness` CLI bundle for Linux and macOS, a Python SDK wheel, a Helm chart, and a Gate image reference pinned by OCI digest. The [release installation guide](https://github.com/shvma/openwitness/blob/openwitness-v0.3.0/docs/install.md) covers verification and installation. Build the `ow-stand` and `ow-fixture` test services from source for the local pilots.
+The [0.4.0 release](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.4.0) provides the `openwitness` and `ow-harness` CLI bundle for Linux and macOS, a Python SDK wheel, a Helm chart, and a Gate image reference pinned by OCI digest. The [release installation guide](https://github.com/shvma/openwitness/blob/openwitness-v0.4.0/docs/install.md) covers verification and installation. Build the `ow-stand` and `ow-fixture` test services from source for the local pilots.
 
 ## Quickstart
 
 Run a local MCP fixture on Linux or macOS with Rust 1.95 or later and Python 3.9 or later. The commands use the Cargo workspace at the root of the tagged release.
 
 ```bash
-git clone --branch openwitness-v0.3.0 https://github.com/shvma/openwitness.git
+git clone --branch openwitness-v0.4.0 https://github.com/shvma/openwitness.git
 cd openwitness
 cargo build --locked -p ow-platform -p ow-harness -p ow-fixture -p ow-stand
 demo_dir="$(mktemp -d)/demo"
@@ -44,6 +44,7 @@ Each attestation covers one recorded scenario and observation window. The [techn
 | --- | --- |
 | Gate a tool release in CI, or evaluate a new policy against archived signed scenario results without rerunning the tool. | [Admission API](docs/platform.md#допуск-через-http) · [Python SDK](docs/sdk.md) · [Offline suite replay](docs/qualification.md#пересчитать-историческое-решение-набора) |
 | Observe changes to a GitHub issue with a scoped read credential, or collect network and process events in the Linux eBPF test profile. | [GitHub issue observer](adapters/github-issue/README.md) · [Linux eBPF tests](docs/testing.md#повторить-проверку-ebpf) |
+| Limit fields in managed MCP tool responses, redact or withhold supported sensitive values, and send policy decisions to a local SIEM collector. | [Response policy](docs/dispatch.md#ограничить-данные-в-ответах-mcp) · [Native stdio](docs/dispatch.md#защита-нативного-mcp-stdio) · [SIEM export](docs/dispatch.md#передать-решения-политики-в-siem) |
 | Require a single-use permit for a specific call and exact arguments. Use a checkpointed action journal to link a recorded initiator, the approval, and observed effects. | [Guarded calls](docs/dispatch.md) · [Signed action journal](docs/provenance.md) |
 | Attribute a write among concurrent changes, detect temporary ACL changes from PostgreSQL history, and recover the original receipt on retry after a lost response and synchronous failover in the local pilot. | [Write attribution](docs/dispatch.md#атрибуция-записи-в-локальном-стенде) · [PostgreSQL history](docs/history.md) · [Failover test](docs/failover.md) |
 | Admit a Pod by its platform image digest. In the separate Docker pilot, enforce stateful egress to trusted services, stop a watched container on detected rule changes or trusted-service restarts, and reconcile cleanup after a crash. | [Kubernetes webhook and Helm](docs/kubernetes.md) · [Docker OCI pilot](docs/oci-pilot.md) · [Watch](docs/oci-watch.md) · [Recovery](docs/oci-recovery.md) |
@@ -51,13 +52,10 @@ Each attestation covers one recorded scenario and observation window. The [techn
 
 OpenShell isolates agent workloads and OpenAPPA checks information flow before tool calls. OpenWitness verifies effects for a measured build and can correlate them with supported OpenShell logs and OpenAPPA decision records. [OpenShell](https://docs.nvidia.com/openshell/) · [OpenAPPA](https://github.com/archestra-ai/OpenAPPA)
 
-### New in 0.3.0
+### New in 0.4.0
 
-- Collect evidence before a tool starts and pin GitHub repository and owner IDs in observations. [Observation boundaries](docs/platform.md#границы-наблюдения) · [GitHub issue observer](adapters/github-issue/README.md)
-- Recheck admission policy during a watched Docker run and verify original incident journals independently. [Docker watch](docs/oci-watch.md) · [Incident evidence](docs/provenance.md#export-a-minimized-investigation-bundle)
-- Pin the final Pod spec and require multiple signed scenarios for one platform image. Use opt-in Gate metrics and separate request processing budgets for API calls and webhook reviews. [Kubernetes](docs/kubernetes.md#проверять-oci-образы-до-создания-pod) · [Gate limits and metrics](docs/platform.md#перегрузка-и-метрики)
-- Run the Rust Streamable HTTP MCP connector on loopback with a separate HTTP write recipient and a PostgreSQL observer with its own role. [Local connector pilot](docs/failover.md#локальный-mcp-коннектор)
-- Plan guarded calls offline from an approved catalog and check the live catalog against each signed permit during execution. [Dispatch guide](docs/dispatch.md#подготовить-разрешения)
+- Apply one SHA-256-pinned response policy to managed stdio calls and the local Streamable HTTP adapter. The policy projects approved fields and can redact or withhold common credential, email, phone and payment card patterns. [Configure a response policy](docs/dispatch.md#ограничить-данные-в-ответах-mcp)
+- Send versioned policy events to a local HTTP collector without tool arguments or raw results. With export enabled, collector acknowledgement is required before returning the processed result. [Connect a SIEM collector](docs/dispatch.md#передать-решения-политики-в-siem)
 
 ## Pilot status
 
