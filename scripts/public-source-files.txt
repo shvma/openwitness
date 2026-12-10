@@ -150,6 +150,7 @@ docs/dispatch.md
 docs/failover.md
 docs/history.md
 docs/install.md
+docs/keel.md
 docs/kubernetes.md
 docs/oci-egress.md
 docs/oci-network.md
@@ -170,8 +171,17 @@ examples/draft/suite/acl.contract.json
 examples/draft/suite/acl.scenario.json
 examples/draft/suite/label.contract.json
 examples/draft/suite/label.scenario.json
+examples/keel/openwitness-0.4.0.patch
 examples/runtime/appa-replay.jsonl
 examples/runtime/openshell.ocsf.jsonl
+integrations/keel/catalog/awesome-agent-hardening.yaml
+integrations/keel/extension/README.md
+integrations/keel/extension/pyproject.toml
+integrations/keel/extension/src/openwitness_keel/__init__.py
+integrations/keel/extension/src/openwitness_keel/archive.py
+integrations/keel/extension/tests/test_extension.py
+integrations/keel/model/openwitness/2026-12-10.yaml
+scripts/assess-ci-requirements.txt
 scripts/check-lockfile.py
 scripts/demo.py
 scripts/dispatch-demo.py
@@ -191,6 +201,7 @@ scripts/oci_recovery.py
 scripts/oci_services.py
 scripts/oci_stateful.py
 scripts/oci_watch.py
+scripts/openwitness-assess.py
 scripts/provenance-demo.py
 scripts/public-source-files.txt
 scripts/python-build-requirements.txt
@@ -217,6 +228,8 @@ tests/delivery/check-kubernetes.py
 tests/delivery/kind-calico.yaml
 tests/delivery/test_chart.py
 tests/dispatch/peer.py
+tests/keel/replay.py
+tests/keel/smoke.py
 tests/oci-network/Dockerfile
 tests/oci-network/Dockerfile.multi
 tests/oci-network/acl-contract.json

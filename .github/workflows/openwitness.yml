@@ -56,6 +56,15 @@ jobs:
         run: |
           python3 -B -m unittest discover -s tests/release
           python3 -B scripts/export-public.py --output "${RUNNER_TEMP}/openwitness-source.tar.gz"
+      - name: Verify the Keel assessment workspace and signed replay
+        run: |
+          /usr/bin/python3.12 -m venv "${RUNNER_TEMP}/ow-keel-tools"
+          "${RUNNER_TEMP}/ow-keel-tools/bin/python" -m pip install --only-binary=:all: --no-deps \
+            --require-hashes -r scripts/assess-ci-requirements.txt
+          export PATH="${RUNNER_TEMP}/ow-keel-tools/bin:$PATH"
+          /usr/bin/python3.12 -B tests/keel/smoke.py --python /usr/bin/python3.12
+          /usr/bin/python3.12 -B tests/keel/replay.py --python /usr/bin/python3.12 \
+            --demo-output "${RUNNER_TEMP}/ow-demo" --openwitness "$PWD/target/debug/openwitness"
       - name: Validate the Helm chart
         run: |
           cd "${RUNNER_TEMP}"

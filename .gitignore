@@ -3,3 +3,5 @@ target/
 target-linux/
 *.key
 __pycache__/
+
+.openwitness/

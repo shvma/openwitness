@@ -5,6 +5,11 @@ This file records changes that affect OpenWitness users and operators. Versions 
 
 ## [Unreleased]
 
+### Added
+
+- Add OpenWitness Assess with the full pinned Keel engine, native MCP, a threat catalog, a report editor and an Awesome Agent Hardening coverage map.
+- Attach approved OpenWitness evidence to an assessment or finding and replay the signed historical admission decision.
+
 ## [0.4.0] - 2026-12-09
 
 Apply a shared response policy to managed MCP calls and send policy decisions to a local SIEM collector.

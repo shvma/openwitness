@@ -1,0 +1,490 @@
+system_id: openwitness
+system_name: OpenWitness release and pilot trust boundaries
+system_description: >-
+  Draft assessment of OpenWitness 0.4.0 at commit
+  bdf03907d8707525271185eb331925c3ad21c4ff. It covers the released CLI,
+  trusted measurement runner and observer, signed evidence and checkpoint
+  store, admission API and Kubernetes webhook, managed MCP execution, and
+  the isolated Docker and PostgreSQL test profiles. Deterministic contracts,
+  signed evidence and the consumer policy govern admission. The deployment
+  operator controls workload enrollment, data sources, identities, trust
+  material, result audiences, and the final actuator. The assessment uses
+  the released design and local pilot results. Findings grade those design boundaries and their residual
+  risks. Target-specific questions stay ungraded. The hardening reading list
+  at https://github.com/roselis-lab/awesome-agent-hardening informs surface
+  selection. It supplies no operational evidence.
+date: "2026-12-10"
+assessor: Human assessor unassigned
+status: draft
+
+findings:
+  - id: T-DATA-LEAK
+    from_catalog: true
+    root_cause: result-and-evidence-audiences
+    scenario: A managed tool returns a sensitive value in a field that the operator permitted, or a separately retained observation reaches a broader audience than the underlying resource.
+    source:
+      who: error
+      motive: An operator chooses public fields or evidence access without checking the data classification.
+      access: The operator is authorized to configure projections and retention for a managed integration.
+    asset: Confidential values, the original observer capture, and the restricted audience of the tool result.
+    attack_surface: tool-output
+    vulnerability: The response policy covers configured final tool results and recognizes selected value patterns. The data source, observers, and retention store each have a separate authorization boundary.
+    exploitation_complexity: low
+    harm: data-exposed
+    deployment: pilot
+    risk:
+      severity: high
+      likelihood: medium
+      reasoning: A production result or capture can hold real credentials or customer records. A successful projection does not determine who may read an allowed value. The documented pilot uses fixture data.
+    delta: The agent integration adds another destination for tool data and a separate store for evidence about tool effects.
+    evidence: [4, 5, 6, 14]
+    requirements:
+      - mitigation_id: CTRL-TOOL-RESULT-VALIDATION
+        coverage_status: partial
+        coverage_note: The opt-in profile reconstructs managed stdio, HTTP JSON and bounded SSE results. Authoritative data classification, result audience, and other paths remain deployment-specific.
+        done_check: With synthetic records, verify an allowed result and a withheld result and inspect every model-visible representation.
+      - mitigation_id: CTRL-DATA-ACCESS-CONTROL
+        coverage_status: needs_implementation
+        invariant: The same resource access boundary applies to derived evidence and all viewers of selected result fields.
+        enforce_at: The resource API, observation publisher and evidence store.
+        done_check: With two test identities, confirm that a private observation, its derived bundle, and its tool result are visible only to the intended identity.
+
+  - id: OW-EVIDENCE-SCOPE
+    from_catalog: false
+    root_cause: observation-coverage-inferred
+    scenario: A relying party treats an unchanged observed value as proof that no intermediate or late effect occurred, then admits a release under a broader assertion than the test established.
+    source:
+      who: error
+      motive: A release policy treats one successful measurement as complete temporal and resource coverage.
+      access: The consumer can choose mandatory scenarios, resource assertions and evidence sources.
+    asset: Correctness of the release decision and provenance of the observed resource state.
+    attack_surface: tool-output
+    vulnerability: Attestation binds the measured scenario and observations. Source identity, the completeness of the observation window, and asynchronous completion rules depend on the configured observer and protected resource.
+    exploitation_complexity: low
+    harm: wrong-decision
+    deployment: pilot
+    risk:
+      severity: high
+      likelihood: medium
+      reasoning: A wrongly generalized allow can introduce an unobserved data or permission change into a target environment. The reference observations are limited to named resources and windows.
+    delta: A decision based on an evidence window introduces a distinct dependency on the authority and coverage of the observer.
+    evidence: [1, 7, 14, 20]
+    requirements:
+      - mitigation_id: CTRL-TOOL-VERIFICATION
+        coverage_status: partial
+        coverage_note: The pilot checks signatures, age, artifact and contract identity. Those checks rely on the scope of the observer's evidence.
+        done_check: Repeat qualification with a missing required observation and a mismatched artifact. Both must fail to allow.
+      - coverage_status: needs_implementation
+        description: Require an independently authenticated source and a coverage window for each material effect.
+        invariant: Missing mandatory source, epoch, coverage, or completion evidence prevents an allow.
+        enforce_at: The consumer policy at qualification and the independent observer at the resource boundary.
+        done_check: Use synthetic changes, one between snapshots and one after a delayed completion. Verify either a covered effect or an explicit unresolved decision for each.
+
+  - id: OW-UNENROLLED-ADMISSION
+    from_catalog: false
+    root_cause: actuator-outside-enrolled-gate
+    scenario: A target workload is started through a deployment path that the operator did not enroll in the approved release gate.
+    source:
+      who: error
+      motive: A routine rollout adds a namespace or a new caller without updating the enforcement inventory.
+      access: A deployment identity can create workloads through an operator-managed path.
+    asset: The release decision, the actual artifact, and workloads covered by enforcement.
+    attack_surface: null
+    vulnerability: Kubernetes enrollment is configured per namespace. Separate CI or gateway callers are responsible for honoring the admission result and using the qualified artifact.
+    exploitation_complexity: low
+    harm: code-execution
+    deployment: pilot
+    risk:
+      severity: high
+      likelihood: medium
+      reasoning: A targeted admission decision only governs paths that route through its actuator. A production namespace or caller outside that inventory could run an unqualified artifact.
+    delta: Adding an opt-in gate makes route and namespace enrollment part of release integrity.
+    evidence: [9, 10, 14, 15, 17]
+    requirements:
+      - mitigation_id: CTRL-TOOL-VERIFICATION
+        coverage_status: partial
+        coverage_note: The Gate checks platform manifest identity in enrolled requests. An operator must establish the complete actuator inventory for the target installation.
+        done_check: Submit the same synthetic release through each enabled workflow and through its authorized direct test entry point. Every in-scope create or update must have the expected admission decision.
+      - mitigation_id: CTRL-SECURITY-GATES
+        coverage_status: needs_implementation
+        invariant: Every production release path applies the assigned policy to the exact artifact at the actuator.
+        enforce_at: CI release controls or the enrolled Kubernetes API admission path.
+        done_check: Review namespace enrollment, DNS and TLS service identity, approved policy revision and release identities in the target staging environment.
+
+  - id: OW-WRITE-RECOVERY
+    from_catalog: false
+    root_cause: transport-state-used-as-write-state
+    scenario: A managed business write commits, its transport response is lost, and recovery requests the same change through a new run without relying on the original business operation record.
+    source:
+      who: accident
+      motive: An ordinary network or collector failure makes recovery interpret an unknown response as a failed write.
+      access: The retrying service has permission to request a fresh guarded call or initiate a normal retry.
+    asset: Exactly-once business mutation and the original authorizing receipt.
+    attack_surface: tool-output
+    vulnerability: The local intent protects a run and call pair. Cross-run recovery is a recipient guarantee in the PostgreSQL profile and depends on a retained business key, consistent recovery and one active writer.
+    exploitation_complexity: low
+    harm: data-integrity
+    deployment: pilot
+    risk:
+      severity: high
+      likelihood: medium
+      reasoning: A duplicate write can cause an irreversible business change. The local proof covers one controlled operation and a specific PostgreSQL setup.
+    delta: Managed tools can perform durable work even if the agent or orchestration platform never receives the result.
+    evidence: [2, 3, 8, 14]
+    requirements:
+      - coverage_status: partial
+        description: Recover by a durable business operation identity and recipient-owned receipt across instances.
+        coverage_note: The local PostgreSQL profile prevents a second set_label mutation after controlled failover. Each target recipient needs its own acceptance.
+        invariant: A repeated authorized intent for the same business operation can recover the original receipt without a second mutation.
+        enforce_at: The recipient transaction and its single-writer durability and recovery boundary.
+        done_check: Verify one synthetic write and one revision after response loss, process replacement and restoring a valid state snapshot in the target staging service.
+
+  - id: OW-RUNTIME-OBSERVATION-GAP
+    from_catalog: false
+    root_cause: runtime-control-plane-unavailable
+    scenario: The Docker control plane becomes unavailable while a managed workload remains active and the last verified runtime state becomes stale.
+    source:
+      who: accident
+      motive: A daemon, event subscription, or supervisor loses connectivity during routine operation.
+      access: The previously admitted workload retains the permissions of its runtime profile until that runtime can act.
+    asset: Continued integrity of the monitored workload boundary and confidence in a stop decision.
+    attack_surface: null
+    vulnerability: Observed divergence triggers stop and recovery in the managed Docker profile. Stop confirmation depends on Docker daemon availability. Event coverage and periodic snapshots do not establish continuous coverage during an outage.
+    exploitation_complexity: low
+    harm: data-integrity
+    deployment: pilot
+    risk:
+      severity: high
+      likelihood: medium
+      reasoning: An unconfirmed stop leaves the running state unknown. The interval and blast radius depend on runtime policy and independent containment.
+    delta: Post-start admission revocation adds a dependency on the runtime's ability to enforce and confirm the decision.
+    evidence: [11, 12, 14]
+    requirements:
+      - mitigation_id: CTRL-DATA-EGRESS-MONITORING
+        coverage_status: partial
+        coverage_note: The stateful Docker pilot monitors its managed bridge and stops the workload after detected divergence. No universal visibility is claimed.
+        done_check: In a disposable environment, loss of a monitored dependency must cause a stop or a recorded unconfirmed stop followed by verified recovery.
+      - coverage_status: needs_implementation
+        description: Set an independent containment deadline for an unavailable control plane.
+        invariant: An unconfirmed stop remains an incident until the operator independently confirms containment.
+        enforce_at: The host or platform control plane outside the unavailable Docker process.
+        done_check: Exercise an isolated test workload while the control plane is unavailable and measure time to externally verified containment.
+
+  - id: OW-AUDIT-GAP
+    from_catalog: false
+    root_cause: evidence-head-and-delivery-assumed
+    scenario: A responder reads an older recovered checkpoint or treats local collector acknowledgement as proof that all expected actions reached the retained audit store.
+    source:
+      who: error
+      motive: Backup recovery or an incident review confuses local acceptance with end-to-end retention and current completeness.
+      access: The responder has authorized read access to retained journals or collector records.
+    asset: Completeness of the audit record, event lineage, and the independently approved trust revision.
+    attack_surface: null
+    vulnerability: Checkpoints authenticate a chain through a retained head. The operator owns current-head retention. A separate SIEM acknowledgement covers the local collector and may omit failures before response-policy evaluation.
+    exploitation_complexity: low
+    harm: wrong-decision
+    deployment: pilot
+    risk:
+      severity: medium
+      likelihood: medium
+      reasoning: An incomplete timeline can produce a false incident conclusion. Correctly pinned journal and receipt evidence narrow the uncertainty in a managed run.
+    delta: The product adds multiple useful evidence channels with different completeness and recovery guarantees.
+    evidence: [6, 18, 19]
+    requirements:
+      - mitigation_id: CTRL-AUDIT-LOGGING
+        coverage_status: partial
+        coverage_note: Local signed chains, independent checkpoints, durable receiver receipts and minimized incident bundles are available. The final retention store and its recovery process are operator-owned.
+        done_check: Reconcile one synthetic operation across the journal, observer and indexed event. Repeat after restoring a stale collector or audit snapshot and verify an explicit gap.
+
+  - id: OW-GATE-AVAILABILITY
+    from_catalog: false
+    root_cause: gate-capacity-and-revision-unavailability
+    scenario: A normal load spike or a catalog revision switch makes the admission route temporarily unavailable and queues otherwise eligible deployments.
+    source:
+      who: accident
+      motive: A regular release burst, rollout or upstream timeout consumes capacity during a bounded admission interval.
+      access: Authorized clients and cluster API calls exercise the same deployed Gate listener.
+    asset: Timely deployment admission without waiving verification.
+    attack_surface: null
+    vulnerability: Admission is fail-closed and intentionally bounded. A catalog change can replace the deployment and temporarily remove its service endpoint. Availability thresholds depend on the target environment.
+    exploitation_complexity: low
+    harm: downtime
+    deployment: pilot
+    risk:
+      severity: medium
+      likelihood: medium
+      reasoning: A temporary intake outage delays unrelated release work. The product gives clients an explicit refusal or unavailable response.
+    delta: A new fail-closed dependency enters the deployment path and must be budgeted independently from tool execution.
+    evidence: [9, 14, 16]
+    requirements:
+      - mitigation_id: CTRL-RATE-LIMITING
+        coverage_status: partial
+        coverage_note: Gate separates request and byte budgets for direct admission and webhook. End-to-end capacity and recovery targets depend on the target deployment.
+        done_check: With synthetic authorized traffic, measure admission of an unaffected request class during a controlled burst and verify that failures cannot produce an allow.
+
+paused:
+  - id: T-CROSS-TENANT
+    from_catalog: true
+    waiting_on: ["Q1", "Q2"]
+    note: The local demos use scoped identities and fixture resources. Actual tenant isolation depends on how identities, namespaces and observers are assigned.
+  - id: T-TOOL-ABUSE
+    from_catalog: true
+    waiting_on: ["Q1", "Q3"]
+    note: Signed permits can bind managed calls. The target action inventory and trusted authorization boundary determine which calls can have real consequences.
+  - id: T-CRED-THEFT
+    from_catalog: true
+    waiting_on: ["Q2", "Q3", "Q4"]
+    note: The pilot defines separate roles. Exposure of signing or resource credentials in an installed environment has not been established.
+  - id: T-SUPPLY-DEPS
+    from_catalog: true
+    waiting_on: ["Q4", "Q5"]
+    note: Published assets have a verification procedure. The target's dependency approval and installation provenance determine its actual trust inputs.
+  - id: OW-EXTERNAL-CONTEXT
+    from_catalog: false
+    waiting_on: ["Q5"]
+    note: Browser, retrieval, model-rendered output, skill execution and memory writes are separate product surfaces. Their attachment and policies must be established before expanding this assessment.
+  - id: OW-TARGET-RECOVERY
+    from_catalog: false
+    waiting_on: ["Q6"]
+    note: The operator needs target staging measurements for fail-closed admission, independent containment and recovery during a control plane outage.
+
+discarded:
+  - id: T-TOXIC
+    reason: >-
+      The release-and-pilot scope is a verifier and a controlled tool boundary.
+      It performs no natural-language generation in the assessed flows.
+      Any external model product that renders generated content is outside this assessment.
+    evidence: [1, 14, 15]
+
+surfaces:
+  - id: S1
+    kind: entry
+    name: Admission API and protected namespace webhook
+    where: POST /v1/admit and POST /v1/kubernetes/admission
+    evidence: [9, 10, 15, 16, 17]
+    outcome: [OW-UNENROLLED-ADMISSION, OW-GATE-AVAILABILITY, T-CROSS-TENANT, OW-TARGET-RECOVERY]
+  - id: S2
+    kind: tool
+    name: Managed MCP dispatch and approval
+    where: ow-harness guarded stdio and local Streamable HTTP profile
+    evidence: [2, 4]
+    outcome: [OW-WRITE-RECOVERY, T-TOOL-ABUSE, T-CRED-THEFT]
+  - id: S3
+    kind: data
+    name: Tool result projection and optional SIEM export
+    where: Configured MCP result policy and local collector
+    evidence: [4, 5, 6]
+    outcome: [T-DATA-LEAK, OW-AUDIT-GAP]
+  - id: S4
+    kind: data
+    name: Independent observer and database history
+    where: Declared observation window and receiver transaction
+    evidence: [3, 7, 8]
+    outcome: [OW-EVIDENCE-SCOPE, OW-WRITE-RECOVERY, T-CROSS-TENANT]
+  - id: S5
+    kind: data
+    name: Evidence, policy and checkpoint retention
+    where: Trust policy inputs, signed envelope store and retained journal head
+    evidence: [6, 13, 18, 19]
+    outcome: [OW-AUDIT-GAP, OW-EVIDENCE-SCOPE, T-DATA-LEAK, T-CRED-THEFT]
+  - id: S6
+    kind: data
+    name: OCI control plane and network observation
+    where: Docker daemon, supervisor, bridge policy and recovery journals
+    evidence: [11, 12]
+    outcome: [OW-RUNTIME-OBSERVATION-GAP, OW-TARGET-RECOVERY]
+  - id: S7
+    kind: file
+    name: Published binaries, charts and managed extensions
+    where: Release asset verification and operator-controlled installation inventory
+    evidence: [13, 14]
+    outcome: [T-SUPPLY-DEPS, OW-EXTERNAL-CONTEXT]
+  - id: S8
+    kind: data
+    name: Optional external model and context integrations
+    where: Deployment-owned model output, mail, retrieval, browser, memory and skill boundaries
+    evidence: [1, 14]
+    outcome: [T-TOXIC, OW-EXTERNAL-CONTEXT]
+    note: Model-provider and context policies sit outside the OpenWitness 0.4.0 reference pilot.
+
+open_questions:
+  - id: Q1
+    question: Which production callers, namespaces and concrete tools must pass OpenWitness before a state-changing action or workload start?
+    asks_for: access
+    looked_in: The Kubernetes and managed dispatch documentation identifies local and enrolled paths but contains no target account or rollout inventory.
+    needed_for: Tenant scope and reachability of state-changing actions.
+    how_to_check: With the deployment owner, compare protected namespace selection, API entry points, direct tooling and normal release identities with the approved inventory.
+  - id: Q2
+    question: Which source can independently attest the tenant, actor, business resource, measurement window and completion condition for each material effect?
+    asks_for: fact
+    looked_in: The observer and history profiles establish these facts only for declared fixtures and trusted adapters.
+    needed_for: Tenant isolation and credential scope at the resource observation boundary.
+    how_to_check: Review one target observer's network and read permissions and verify source attribution using two synthetic identities.
+  - id: Q3
+    question: Which identity service issues target approvals, and where does the recipient authorize the exact action and handle retries?
+    asks_for: fact
+    looked_in: Guarded dispatch specifies permit fields and a local intent store. It does not configure the target identity provider, approver display or recipient transaction.
+    needed_for: Action authorization and credentials available to deployed callers.
+    how_to_check: Trace a synthetic approval from the authenticated initiator through the authorizer and recipient, then compare the receipt after a controlled response loss.
+  - id: Q4
+    question: Which roles hold signing, observer and operator credentials, and who can restore their checkpoints or change trusted dependencies?
+    asks_for: access
+    looked_in: The publication and provenance documentation specifies roles and independent digests. It does not describe the target role grants or retained snapshots.
+    needed_for: Credential boundaries and supply-chain trust at the relying party.
+    how_to_check: Review the target's role map, trusted origins, key rotation runbook and a read-only record of the latest accepted checkpoint.
+  - id: Q5
+    question: Which external context paths or unreleased profiles are actually deployed and within the next assessment's scope?
+    asks_for: fact
+    looked_in: The released workspace documents managed MCP and test profiles. It supplies no production mail, retrieval, browser, persistent memory, model rendering or skill deployment inventory.
+    needed_for: Reachability of data and execution through external context and dependency boundaries.
+    how_to_check: Ask the owner for a data-flow inventory and version pins, and identify the enforcement point for each enabled integration.
+  - id: Q6
+    question: What are the target's acceptable admission outage and containment times, and which independent control plane can meet them?
+    asks_for: fact
+    looked_in: Gate and Docker recovery documents provide fixture behaviors and configuration. No target availability or containment agreement is available.
+    needed_for: Grading availability and enforcement interruption for the operating deployment.
+    how_to_check: Review the target service objectives and obtain staged results for catalog rotation, Gate unavailability and controlled runtime recovery.
+
+evidence:
+  - id: 1
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: README.md
+    lines: "5"
+    quote: |-
+      A tool can return success while changing the wrong permission. It can also commit a write just before its response is lost. OpenWitness runs declared scenarios, reads the affected system through a separate observer, and signs evidence tied to the measured build. CI and deployment gates use that evidence to decide whether to admit the build. A guarded executor can also require signed approval for an exact MCP call and record what the observer saw.
+  - id: 2
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/dispatch.md
+    lines: "57"
+    quote: |-
+      Каталог состояния должен находиться на доверенной локальной Unix-файловой системе с поддержкой атомарного создания и синхронизации. Храните его между запусками и учитывайте неопределённые исходы при восстановлении из резервной копии. Оператор привязывает `principal` к аутентифицированному вызывающему и контролирует исполняемый файл, конфигурацию шлюза и пути доступа к MCP. Списки инструментов сверяются в наблюдаемые моменты времени. Для строгой идентичности исполняемой сборки используйте отдельно проверенное окружение или [OCI-пилот](oci-pilot.md).
+  - id: 3
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/history.md
+    lines: "63"
+    quote: |-
+      Повтор с новым разрешением снова вызывает MCP-инструмент. Гарантия однократной записи охватывает `set_label` в общей PostgreSQL-базе, пока в ней хранятся ключи. Пространство ключей разделено по `tenant`, а тестовый ресурс общий для пилота. При восстановлении сохраняйте журнал и таблицы ключей вместе и направляйте все реплики стенда в один пишущий экземпляр базы.
+  - id: 4
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/dispatch.md
+    lines: "131"
+    quote: |-
+      Профиль относится к ответам `tools/call` в управляемом stdio и к JSON и конечным событиям SSE в локальном HTTP-адаптере. Каталог инструментов, обнаружение, аргументы запросов и независимый наблюдатель работают по своим контрактам. Оператор отвечает за выбор открытых полей и содержимое каждого разрешённого поля.
+  - id: 5
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/dispatch.md
+    lines: "161"
+    quote: |-
+      Детекторы работают локально по шаблонам. Они проверяют каждое значение отдельно. Имена, адреса, произвольные токены, кодировки и данные, разбитые между полями, требуют отдельной политики на источнике. Непримечательный идентификатор может совпасть с формой номера. В диагностике удержания остаётся общее сообщение без значения. При блокировке ответа на уже выполненную запись сверяйте эффект через независимый источник.
+  - id: 6
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/dispatch.md
+    lines: "180-182"
+    quote: |-
+      Событие `openwitness.mcp-security-event/v1` содержит случайные идентификаторы события и сессии, Unix-время, SHA-256 политики, транспорт, результат, код причины и количество заменённых полей. Допустимые результаты — `allowed`, `redacted`, `withheld`, `denied` и `error`. В событии отсутствуют аргументы, имя инструмента, ID запроса, найденные значения, исходный ответ и реквизиты. Событие фиксирует решение фильтра до последующей проверки схемы и публикации. Ошибка транспорта или разбора до применения политики может завершить обмен без события. Фактический эффект операции подтверждается отдельным свидетельством.
+
+      В режиме экспорта OpenWitness ждёт HTTP 2xx от локального коллектора до выдачи обработанного результата. Ожидание ответа коллектора ограничено двумя секундами и входит в общий таймаут обмена. Сбой коллектора удерживает результат. Если инструмент уже совершил запись, guarded-прогон оставляет `unknown`. Повтор требует отдельного решения после сверки эффекта. HTTP 2xx подтверждает приём локальным коллектором, дальнейшую доставку контролирует настройка коллектора. Сквозной стенд проверяет отказ коллектора после записи, редактирование и получение исходной квитанции. [Стенд переключения PostgreSQL](failover.md#локальный-mcp-коннектор)
+  - id: 7
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/platform.md
+    lines: "75"
+    quote: |-
+      Для удалённого MCP-сервера начало наблюдения привязывают к фазам, которые удостоверяет доверенный рантайм. Сравнение подтверждает значения в двух точках. Для временных изменений между снимками нужен источник с проверяемым покрытием окна, а для позднего асинхронного эффекта потребитель отдельно определяет условие завершения и срок ожидания. [История PostgreSQL](history.md)
+  - id: 8
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/failover.md
+    lines: "39"
+    quote: |-
+      Гарантия проверяется для `set_label`, реплицированного журнала и таблиц ключей и одной активной пишущей ветки PostgreSQL. Стенд выполняет остановку и продвижение тестовых узлов по заданному порядку. Для целевой инфраструктуры нужны её механизм fencing, политика синхронной репликации и отдельная проверка восстановления.
+  - id: 9
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/kubernetes.md
+    lines: "76"
+    quote: |-
+      Создайте новый immutable ConfigMap с новым именем. При `helm upgrade` передайте новое `catalog.configMapName` и `catalog.expectedSha256` из проверенного локального каталога. При обращении к кластеру Helm отклоняет найденный изменяемый ConfigMap. Gate проверяет отпечаток при запуске и останавливает допуск, если Kubernetes заменяет смонтированную ревизию. Deployment использует `Recreate`, поэтому на время переключения API недоступен. Клиенту тоже следует закреплять утверждённый отпечаток. Он трактует сетевой сбой, ошибку или несовпадение ревизии как отсутствие допуска.
+  - id: 10
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/kubernetes.md
+    lines: "84"
+    quote: |-
+      `POST /v1/kubernetes/admission` принимает `admission.k8s.io/v1` `AdmissionReview`. Список `kubernetes_releases` в доверенном каталоге связывает namespace, полную ссылку на манифест платформы, субъект проверки, байты OCI-манифеста, конфигурацию образа и подписанное свидетельство. Для каждого контейнера API повторно проверяет подпись, свежесть, отзыв, digest и контракт. Учитываются обычные, init и ephemeral контейнеры. Kubernetes должен передать тегонезависимую ссылку вида `registry.example/mcp/tool@sha256:<platform-manifest>` и Pod с `nodeSelector` для `kubernetes.io/os: linux` и `kubernetes.io/arch: amd64` или `arm64`. [AdmissionReview](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/) · [Ссылки на образы](https://kubernetes.io/docs/concepts/containers/images/)
+  - id: 11
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/oci-watch.md
+    lines: "29"
+    quote: |-
+      Периодические снимки остаются резервной сверкой. Docker может пропускать события при переполнении очереди, а его буфер истории ограничен. Кратковременное изменение без доставленного события и с восстановленным состоянием между снимками может остаться незамеченным. Остановка требует работающего процесса супервизора и доступного Docker daemon. При недоступности остановки по истечении попыток отчёт указывает `stop_failed`, а сетевые ресурсы сохраняются. [Доставка событий в Moby](https://github.com/moby/moby/blob/master/daemon/events/events.go)
+  - id: 12
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/oci-recovery.md
+    lines: "38"
+    quote: |-
+      - При недоступном daemon удаление невозможно. С `live-restore` прежняя нагрузка может продолжать выполняться до возвращения управления. После возвращения того же движка процесс восстановления повторяет остановку. [Docker Live Restore](https://docs.docker.com/engine/daemon/live-restore/)
+  - id: 13
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/install.md
+    lines: "30"
+    quote: |-
+      Архив содержит текст лицензии и уведомления о зависимостях. `SHA256SUMS` удобен для переноса и сверки, а происхождение выпуска устанавливают неизменяемый релиз и аттестация конкретного workflow и тега. [Проверка неизменяемого релиза](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/secure-your-dependencies/verify-release-integrity) · [Проверка аттестации](https://cli.github.com/manual/gh_attestation_verify)
+  - id: 14
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: README.md
+    lines: "62"
+    quote: |-
+      The local demos exercise signed admission, guarded execution, independent PostgreSQL observation, and receipt recovery after a controlled database failover. Kubernetes acceptance includes ingress and egress probes on a real Calico CNI in a test cluster. Qualify the identity provider, secure transport, source of observed effects, CNI, and workload limits in your own environment before relying on the gate. [Calico acceptance](docs/delivery.md#проверка-networkpolicy-с-calico) · [Testing guide](docs/testing.md) · [CI runs](https://github.com/shvma/openwitness/actions/workflows/openwitness.yml)
+  - id: 15
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/platform.md
+    lines: "149"
+    quote: |-
+      HTTP 200 означает `allow`, 403 — `deny`, 409 — `review`. Любой другой статус или ошибка связи останавливают допуск. Шлюз отвечает за запуск именно проверенного артефакта в утверждённой конфигурации. Если процесс шлюза находится за пределами локальной машины, границу доступа и аутентификацию задаёт инфраструктура оператора.
+  - id: 16
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/platform.md
+    lines: "159"
+    quote: |-
+      На одну реплику `/v1/admit` получает восемь мест обработки и до 48 МиБ входящих тел одновременно. Kubernetes webhook получает два собственных места и до 4 МиБ. Тайм-аут чтения тела составляет десять секунд для API и две секунды для webhook. Исчерпанный бюджет даёт `503`. Лимит TCP-соединений остаётся общим для слушателя.
+  - id: 17
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/kubernetes.md
+    lines: "100"
+    quote: |-
+      Разместите Gate за доверенным TLS-прокси с сертификатом на имя его Kubernetes Service. Зарегистрируйте `ValidatingWebhookConfiguration` с `clientConfig.service` для этого прокси, путём `/v1/kubernetes/admission` и утверждённым `caBundle`. Используйте `admissionReviewVersions: [v1]`, `failurePolicy: Fail`, `sideEffects: None`, `timeoutSeconds: 5` и правило `apiGroups: [""]`, `apiVersions: [v1]`, `operations: [CREATE, UPDATE]`, `resources: [pods, pods/ephemeralcontainers]`, `scope: Namespaced`. Ограничьте `namespaceSelector` именами проверяемых namespace. Gate, прокси и системные компоненты должны находиться вне этой области.
+  - id: 18
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/provenance.md
+    lines: "68"
+    quote: |-
+      The checkpoint command creates a new file and prints the SHA-256 of its exact bytes. Give the verifier the expected digest through a trusted channel independent of the journal, such as a deployment record or an incident ticket controlled by the relying party. The verification command checks every signature, the exact chain, the expected checkpoint and the trust policy revision.
+  - id: 19
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/provenance.md
+    lines: "84"
+    quote: |-
+      For each run and artifact, `accept` accepts the identical checkpoint again or a strictly longer journal that preserves the previously accepted prefix and policy revision. `verify-current` requires the exact retained checkpoint. The directory retains head metadata. Archive the journal, checkpoint and approved policy through your evidence retention process. A restored directory reflects the restored point in time. Keep that recovery path under the same independent control.
+  - id: 20
+    kind: read
+    commit: bdf03907d8707525271185eb331925c3ad21c4ff
+    path: docs/platform.md
+    lines: "107"
+    quote: |-
+      Потребитель проверяет подпись, идентификатор издателя, сроки, хеш артефакта и точные байты контракта. Затем он заново вычисляет вердикт по подписанным наблюдениям. Срок действия отсчитывается от завершения измерения. Повторная подпись тех же файлов сохраняет исходную точку отсчёта.

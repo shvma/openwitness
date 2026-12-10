@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling>=1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "openwitness-keel"
+version = "0.1.0"
+description = "Operator-controlled OpenWitness replay references for Keel assessments"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+readme = "README.md"
+
+[project.entry-points."keel.extensions"]
+openwitness = "openwitness_keel"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/openwitness_keel"]

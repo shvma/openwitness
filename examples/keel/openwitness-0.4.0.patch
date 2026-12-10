@@ -1,0 +1,49 @@
+diff --git a/catalog/mitigations/CTRL-AUDIT-LOGGING.yaml b/catalog/mitigations/CTRL-AUDIT-LOGGING.yaml
+index a734f28..31a1aab 100644
+--- a/catalog/mitigations/CTRL-AUDIT-LOGGING.yaml
++++ b/catalog/mitigations/CTRL-AUDIT-LOGGING.yaml
+@@ -22,3 +22,11 @@ telemetry: null
+ anti_patterns: []
+ validation: []
+ faq: []
++implementations:
++  - title: OpenWitness 0.4.0 checkpointed journal in the local pilot
++    description: >-
++      Independent verification checks the signatures, order and pinned checkpoint of a captured
++      action journal. The investigation bundle can be verified against original observations. This
++      entry refers to the journal exercised by the OpenWitness provenance demo.
++    reference: https://github.com/shvma/openwitness/blob/openwitness-v0.4.0/docs/provenance.md
++    coverage: local
+diff --git a/catalog/mitigations/CTRL-TOOL-RESULT-VALIDATION.yaml b/catalog/mitigations/CTRL-TOOL-RESULT-VALIDATION.yaml
+index 3c798eb..f10ead7 100644
+--- a/catalog/mitigations/CTRL-TOOL-RESULT-VALIDATION.yaml
++++ b/catalog/mitigations/CTRL-TOOL-RESULT-VALIDATION.yaml
+@@ -68,4 +68,11 @@ validation:
+   base: true
+ faq: []
+ requires: []
+-implementations: []
++implementations:
++  - title: OpenWitness 0.4.0 managed MCP response policy in the local pilot
++    description: >-
++      The opted-in harness projects approved scalar fields and filters supported sensitive values
++      before publishing managed stdio results. The local Streamable HTTP adapter applies the same
++      pinned policy to JSON and SSE. This entry covers the result boundary for those configured calls.
++    reference: https://github.com/shvma/openwitness/blob/openwitness-v0.4.0/docs/dispatch.md
++    coverage: local
+diff --git a/catalog/mitigations/CTRL-TOOL-VERIFICATION.yaml b/catalog/mitigations/CTRL-TOOL-VERIFICATION.yaml
+index 75e9502..319f03f 100644
+--- a/catalog/mitigations/CTRL-TOOL-VERIFICATION.yaml
++++ b/catalog/mitigations/CTRL-TOOL-VERIFICATION.yaml
+@@ -19,3 +19,11 @@ telemetry: null
+ anti_patterns: []
+ validation: []
+ faq: []
++implementations:
++  - title: OpenWitness 0.4.0 signed admission in the local pilot
++    description: >-
++      CI and the Kubernetes Gate evaluate signed observations against trusted requirements for the
++      measured release. The Kubernetes profile binds admission to its platform image digest. This
++      entry covers only the OpenWitness evidence and admission pilot.
++    reference: https://github.com/shvma/openwitness/blob/openwitness-v0.4.0/docs/kubernetes.md
++    coverage: local
