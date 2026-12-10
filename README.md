@@ -8,13 +8,13 @@ A tool can return success while changing the wrong permission. It can also commi
 
 ## Install
 
-OpenWitness 0.5.0 provides CLI bundles for Linux and macOS, a Python SDK wheel, a Helm chart, a digest-pinned Gate image and an attested source archive with OpenWitness Assess. Build the `ow-stand` and `ow-fixture` test services from source for the local pilots. [Release assets](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.5.0) · [Verify and install](docs/install.md)
+OpenWitness 0.5.1 provides CLI bundles for Linux and macOS, a Python SDK wheel, a Helm chart, a digest-pinned Gate image and an attested source archive with OpenWitness Assess. Build the `ow-stand` and `ow-fixture` test services from source for the local pilots. [Release assets](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.5.1) · [Verify and install](docs/install.md)
 
 ## OpenWitness Assess
 
 Model agent threats with the assessment catalog, MCP server and local report editor. Validate assessments and use signed OpenWitness evidence to replay an archived `allow`, `review` or `deny` decision for an assessment or finding.
 
-Run these commands from the 0.5.0 source archive or tag. The assessment workspace requires Git, uv and Python 3.11 or later.
+Run these commands from the 0.5.1 source archive or tag. The assessment workspace requires Git, uv and Python 3.11 or later.
 
 ```bash
 python3 scripts/openwitness-assess.py setup --demo
@@ -29,7 +29,7 @@ The demo opens a draft assessment of OpenWitness 0.4.0 and includes a coverage m
 Run a local MCP fixture on Linux or macOS with Rust 1.95 or later and Python 3.9 or later. The commands use the Cargo workspace at the root of the tagged release.
 
 ```bash
-git clone --branch openwitness-v0.5.0 https://github.com/shvma/openwitness.git
+git clone --branch openwitness-v0.5.1 https://github.com/shvma/openwitness.git
 cd openwitness
 cargo build --locked -p ow-platform -p ow-harness -p ow-fixture -p ow-stand
 demo_dir="$(mktemp -d)/demo"
