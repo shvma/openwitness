@@ -28,12 +28,19 @@ If you already set up a local preview workspace, update the launcher path in you
 
 ```sh
 python3 scripts/openwitness-assess.py run -- schema --check
-python3 scripts/openwitness-assess.py run -- recheck \
-  "$PWD/.openwitness/keel/reports/openwitness/2026-12-10.yaml" --repo "$PWD"
 python3 scripts/openwitness-assess.py run -- site
 ```
 
-The sample's source excerpts refer to OpenWitness 0.4.0. Use a checkout of that release for an exact recheck. The default `site` writes the catalog under the workspace's `public/` directory. Add `--reports /absolute/path/to/reports` for signed-off reports. Add `--include-drafts` only for a private preview. Native export and Jira or Confluence publication remain explicit operator actions. [Keel interfaces](https://github.com/roselis-lab/keel/blob/525d6d6aee2aef106b393caea2a1f1c75f6e7488/docs/interfaces.md)
+The sample's source excerpts refer to OpenWitness 0.4.0. Clone that tag into a separate checkout to recheck the sample.
+
+```sh
+reference_repo="$(mktemp -d)/openwitness-0.4.0"
+git clone --branch openwitness-v0.4.0 --single-branch https://github.com/shvma/openwitness.git "$reference_repo"
+python3 scripts/openwitness-assess.py run -- recheck \
+  "$PWD/.openwitness/keel/reports/openwitness/2026-12-10.yaml" --repo "$reference_repo"
+```
+
+The default `site` writes the catalog under the workspace's `public/` directory. Add `--reports /absolute/path/to/reports` for signed-off reports. Add `--include-drafts` only for a private preview. Native export and Jira or Confluence publication remain explicit operator actions. [Keel interfaces](https://github.com/roselis-lab/keel/blob/525d6d6aee2aef106b393caea2a1f1c75f6e7488/docs/interfaces.md)
 
 ## Link a verified OpenWitness run
 

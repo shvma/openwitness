@@ -117,6 +117,7 @@ jobs:
           "$helm" package "$RUNNER_TEMP/openwitness-chart/openwitness" --destination "$staged"
           test -f "$staged/openwitness-$version.tgz"
           cp scripts/install.py "$staged/"
+          python3 -B scripts/export-public.py --output "$staged/openwitness-source-$version.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: distribution
@@ -230,7 +231,7 @@ jobs:
           for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
             cp "$artifacts/bundle-$target/openwitness-v$version-$target.tar.gz" "$staged/"
           done
-          for name in install.py "openwitness_sdk-${version}-py3-none-any.whl" "openwitness-$version.tgz"; do
+          for name in install.py "openwitness_sdk-${version}-py3-none-any.whl" "openwitness-$version.tgz" "openwitness-source-$version.tar.gz"; do
             cp "$artifacts/distribution/$name" "$staged/"
           done
           image="ghcr.io/${GITHUB_REPOSITORY,,}/openwitness-gate"

@@ -5,10 +5,18 @@ This file records changes that affect OpenWitness users and operators. Versions 
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
+OpenWitness Assess brings Keel threat modeling and signed OpenWitness evidence into one local assessment workflow.
+
 ### Added
 
-- Add OpenWitness Assess with the full pinned Keel engine, native MCP, a threat catalog, a report editor and an Awesome Agent Hardening coverage map.
-- Attach approved OpenWitness evidence to an assessment or finding and replay the signed historical admission decision.
+- Install the pinned Keel engine with its native MCP server, threat catalog, report editor, validation, and export.
+- Attach an approved OpenWitness evidence reference to an assessment or finding. Replay the signed historical admission decision against the archived policy and evaluation time.
+- Start from a draft assessment of OpenWitness 0.4.0 and a catalog cross-reference covering 14 Awesome Agent Hardening topics.
+- Download the attested source archive with the OpenWitness Assess launcher and integration files.
+- Filter captured output from an exactly approved command on a workstation or server agent. Verify and stage an operator-approved skill tree by manifest digest.
+- Test access to a single local model with a Keycloak OIDC gateway. Document authenticated SIEM forwarding with verified TLS, bounded queues and ingest delay monitoring.
 
 ## [0.4.0] - 2026-12-09
 

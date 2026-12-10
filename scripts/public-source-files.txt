@@ -105,7 +105,9 @@ crates/ow-platform/src/release.rs
 crates/ow-platform/src/replay.rs
 crates/ow-platform/src/replay_cli.rs
 crates/ow-platform/src/runtime.rs
+crates/ow-platform/src/skill_trust_cli.rs
 crates/ow-platform/src/suite.rs
+crates/ow-platform/src/terminal.rs
 crates/ow-platform/tests/incident_bundle.rs
 crates/ow-platform/tests/minimized.rs
 crates/ow-platform/tests/oci_network_profile.rs
@@ -113,7 +115,9 @@ crates/ow-platform/tests/oci_profile.rs
 crates/ow-platform/tests/oci_stateful_profile.rs
 crates/ow-platform/tests/platform.rs
 crates/ow-platform/tests/provenance_cli.rs
+crates/ow-platform/tests/skill_trust.rs
 crates/ow-platform/tests/suite_core.rs
+crates/ow-platform/tests/terminal.rs
 crates/ow-sensor/Cargo.toml
 crates/ow-sensor/build.rs
 crates/ow-sensor/check/check.py
@@ -140,6 +144,12 @@ deploy/helm/openwitness/templates/networkpolicy.yaml
 deploy/helm/openwitness/templates/service.yaml
 deploy/helm/openwitness/values.schema.json
 deploy/helm/openwitness/values.yaml
+deploy/llm-gateway/.gitignore
+deploy/llm-gateway/README.md
+deploy/llm-gateway/e2e.mjs
+deploy/llm-gateway/gateway.mjs
+deploy/llm-gateway/package-lock.json
+deploy/llm-gateway/package.json
 docker/Dockerfile.bpf
 docker/Dockerfile.gate
 docker/Dockerfile.gate.dockerignore
@@ -165,6 +175,9 @@ docs/qualification.md
 docs/runtime-advisories.md
 docs/sdk.md
 docs/security-review.md
+docs/siem-tls.md
+docs/skill-trust.md
+docs/terminal.md
 docs/testing.md
 examples/draft/effect-contract.json
 examples/draft/suite/acl.contract.json

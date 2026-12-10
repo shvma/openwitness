@@ -14,7 +14,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::{mcp_content::valid_content, parse_json, read_file_limited, validate_sha256};
-use sensitive::{SensitiveData, SensitiveWithheld};
+pub use sensitive::SensitiveData;
+use sensitive::SensitiveWithheld;
 use siem::Decision;
 pub use siem::{Siem, Transport};
 
