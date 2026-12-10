@@ -12,7 +12,7 @@ OpenWitness 0.5.0 provides CLI bundles for Linux and macOS, a Python SDK wheel, 
 
 ## OpenWitness Assess
 
-Model agent threats with Keel's catalog, native MCP server and local report editor. Validate assessments and use signed OpenWitness evidence to replay an archived `allow`, `review` or `deny` decision for an assessment or finding.
+Model agent threats with the assessment catalog, MCP server and local report editor. Validate assessments and use signed OpenWitness evidence to replay an archived `allow`, `review` or `deny` decision for an assessment or finding.
 
 Run these commands from the 0.5.0 source archive or tag. The assessment workspace requires Git, uv and Python 3.11 or later.
 
@@ -22,7 +22,7 @@ python3 scripts/openwitness-assess.py check
 python3 scripts/openwitness-assess.py ui
 ```
 
-The demo opens a draft assessment of OpenWitness 0.4.0 and includes a coverage map for 14 Awesome Agent Hardening topics. [Assessment guide](docs/keel.md) · [Verify the source archive](docs/install.md#установка-openwitness-assess)
+The demo opens a draft assessment of OpenWitness 0.4.0 and includes a coverage map for 14 Awesome Agent Hardening topics. [Assessment guide](docs/assess.md) · [Verify the source archive](docs/install.md#установка-openwitness-assess)
 
 ## Quickstart
 
@@ -65,7 +65,7 @@ Each attestation covers one recorded scenario and observation window. The [techn
 | Attribute a write among concurrent changes, detect temporary ACL changes from PostgreSQL history, and recover the original receipt on retry after a lost response and synchronous failover in the local pilot. | [Write attribution](docs/dispatch.md#атрибуция-записи-в-локальном-стенде) · [PostgreSQL history](docs/history.md) · [Failover test](docs/failover.md) |
 | Admit a Pod by its platform image digest. In the separate Docker pilot, enforce stateful egress to trusted services, stop a watched container on detected rule changes or trusted-service restarts, and reconcile cleanup after a crash. | [Kubernetes webhook and Helm](docs/kubernetes.md) · [Docker OCI pilot](docs/oci-pilot.md) · [Watch](docs/oci-watch.md) · [Recovery](docs/oci-recovery.md) |
 | Correlate runtime records with a call and its measured effects, then export a minimized, signed investigation bundle. | [Runtime records](docs/platform.md#отчёт-о-действии-в-рантайме) · [Investigation bundle](docs/provenance.md#export-a-minimized-investigation-bundle) |
-| Model agent threats in Keel, validate an assessment and attach a replay-verified reference to signed OpenWitness evidence. | [OpenWitness Assess](docs/keel.md) · [Hardening coverage map](integrations/keel/catalog/awesome-agent-hardening.yaml) |
+| Model agent threats, validate an assessment and attach a replay-verified reference to signed OpenWitness evidence. | [OpenWitness Assess](docs/assess.md) · [Hardening coverage map](integrations/assess/catalog/awesome-agent-hardening.yaml) |
 
 OpenShell isolates agent workloads and OpenAPPA checks information flow before tool calls. OpenWitness verifies effects for a measured build and can correlate them with supported OpenShell logs and OpenAPPA decision records. [OpenShell](https://docs.nvidia.com/openshell/) · [OpenAPPA](https://github.com/archestra-ai/OpenAPPA)
 

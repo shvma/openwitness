@@ -178,11 +178,19 @@ def verify_ui(port, workspace, mcp, vocabulary):
         for entry in json.loads(body)["sources"]
     ), "Keel did not serve the supplemental coverage matrix")
     status, body, media = http(port, "GET", "/")
-    require(status == 200 and media.startswith("text/html"), "Native Keel UI did not return HTML")
+    require(status == 200 and media.startswith("text/html") and b"<title>OpenWitness Assess</title>" in body,
+            "The editor did not return the branded application shell")
     script = re.search(rb'<script[^>]+src="(/assets/[^"]+\.js)"', body)
     require(script, "Native Keel application shell lacks a local JavaScript asset")
     status, body, media = http(port, "GET", script[1].decode("ascii"))
-    require(status == 200 and "javascript" in media and b"Keel" in body, "Keel UI asset did not load")
+    require(status == 200 and "javascript" in media and b"OpenWitness Assess" in body,
+            "The branded editor asset did not load")
+    for action in ("export", "publish"):
+        require(f"run --workspace {workspace} -- {action} ".encode() in body,
+                "The share command should use the current OpenWitness Assess workspace")
+    status, body, _ = http(port, "GET", "/openapi.json")
+    require(status == 200 and json.loads(body)["info"]["title"] == "OpenWitness Assess",
+            "The editor API used an unexpected title")
     require(http(port, "GET", "/api/vocabulary", headers={"Host": "unapproved.invalid"})[0] == 400,
             "Keel did not reject an unapproved Host")
     saved = workspace / "reports" / REPORT["system_id"] / f"{REPORT['date']}.yaml"
@@ -218,6 +226,8 @@ def verify_site(native, workspace, scratch, environment, caller_commit):
         result = run(native, environment, ("--", "site", *flags))
         require(f"({included} report(s) included)" in result and (output / "index.html").is_file(),
                 f"Unexpected native site export for {mode}: {result}")
+        require("OpenWitness Assess</title>" in (output / "index.html").read_text(encoding="utf-8"),
+                "The default static site was not branded")
         require(caller_commit not in (output / "index.html").read_text(encoding="utf-8"),
                 "Native site published the unrelated caller repository hash")
         rendered = list(output.glob(f"**/*{REPORT['system_id']}*"))
@@ -291,7 +301,8 @@ def main():
                 "protocolVersion": "2025-11-25", "capabilities": {},
                 "clientInfo": {"name": "openwitness-smoke", "version": "1"},
             })
-            require(initialized["serverInfo"]["name"] == "keel", "Generated MCP config did not start Keel")
+            require(initialized["serverInfo"]["name"] == "OpenWitness Assess",
+                    "Generated MCP config did not start OpenWitness Assess")
             mcp.send({"method": "notifications/initialized"})
             tools = {item["name"]: item for item in mcp.request("tools/list", {})["tools"]}
             require(tools["get_vocabulary"]["annotations"]["readOnlyHint"], "Keel vocabulary tool is missing")
@@ -316,7 +327,7 @@ def main():
         require(not list(outsider.iterdir()), "Keel touched a catalog, report or venv outside its workspace")
         require(all(path.read_bytes() == original for path, original in caller_files.items()),
                 "Keel changed a file in the unrelated caller repository")
-    print("Keel setup, native MCP, UI/REST and private report/site flows verified")
+    print("OpenWitness Assess setup, MCP, editor/API and private report/site flows verified")
 
 
 if __name__ == "__main__":

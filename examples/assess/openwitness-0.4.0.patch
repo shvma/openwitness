@@ -1,3 +1,7 @@
+OpenWitness adds the pilot implementation records below.
+Based on Keel (https://github.com/roselis-lab/keel), copyright 2026
+Aleksandr Goncharov, Apache-2.0. The installed engine retains its original notices.
+
 diff --git a/catalog/mitigations/CTRL-AUDIT-LOGGING.yaml b/catalog/mitigations/CTRL-AUDIT-LOGGING.yaml
 index a734f28..31a1aab 100644
 --- a/catalog/mitigations/CTRL-AUDIT-LOGGING.yaml
