@@ -1,0 +1,84 @@
+source:
+  id: awesome-agent-hardening
+  title: Awesome Agent Hardening
+  kind: best_practice
+  version: d0372789fe1a5bc0f73c0c8adad9cce088f73b00
+  url: https://github.com/roselis-lab/awesome-agent-hardening/tree/d0372789fe1a5bc0f73c0c8adad9cce088f73b00
+  checked: '2026-12-10'
+  entry_count: 14
+  note: >-
+    A thematic cross-reference of the list's substantive sections. Covered means a Keel
+    catalog card addresses part of the theme. Deployment status and evidence belong to
+    each system's assessment. Contents, Contributing and Footnotes are navigation.
+entries:
+- ref: ground-rules
+  title: Ground Rules
+  state: covered
+  threats: [T-TOOL-ABUSE, T-DATA-LEAK]
+  mitigations: [CTRL-PRIVILEGE-CONTROL, CTRL-AUDIT-LOGGING]
+- ref: principles
+  title: Principles
+  state: covered
+  threats: [T-TOOL-ABUSE, T-DATA-LEAK]
+  mitigations: [CTRL-CONTEXT-FILTERING, CTRL-IRREVERSIBLE-ACTION-GUARD]
+- ref: model-only
+  title: Model Only
+  state: covered
+  threats: [T-HALLUCINATION]
+  mitigations: [CTRL-OUTPUT-VALIDATION]
+- ref: mail-and-rag
+  title: Mail and RAG
+  state: covered
+  threats: [T-SOURCE-POISON, T-DATA-LEAK]
+  mitigations: [CTRL-CONTEXT-FILTERING, CTRL-OUTPUT-ENCODING]
+- ref: tools-and-mcp
+  title: Tools and MCP
+  state: covered
+  threats: [T-TOOL-ABUSE, T-SUPPLY-DEPS]
+  mitigations: [CTRL-TOOL-VERIFICATION, CTRL-TOOL-RESULT-VALIDATION, CTRL-MCP-REGISTRY]
+- ref: shell-and-files
+  title: Shell and Files
+  state: covered
+  threats: [T-CMD-INJECT, T-CODEGEN]
+  mitigations: [CTRL-COMMAND-SANDBOX, CTRL-INPUT-PARAMETERIZATION]
+- ref: browser
+  title: Browser
+  state: covered
+  threats: [T-SOURCE-POISON, T-DATA-LEAK]
+  mitigations: [CTRL-URL-ALLOWLIST, CTRL-OUTPUT-ENCODING]
+  outside: Browser origin permissions and human confirmation need browser-specific deployment checks.
+- ref: memory
+  title: Memory
+  state: covered
+  threats: [T-SOURCE-POISON, T-CROSS-TENANT]
+  mitigations: [CTRL-MEMORY-ISOLATION, CTRL-MEMORY-VERSIONING]
+- ref: skills-and-marketplaces
+  title: Skills and Marketplaces
+  state: covered
+  threats: [T-SUPPLY-DEPS]
+  mitigations: [CTRL-VERSION-PINNING, CTRL-INTEGRITY-VERIFICATION, CTRL-EXTENSION-SANDBOX]
+- ref: unattended-agents
+  title: Unattended Agents
+  state: covered
+  threats: [T-TOOL-ABUSE, T-DOS, T-CROSS-TENANT]
+  mitigations: [CTRL-ITERATION-LIMITS, CTRL-COMMAND-SANDBOX, CTRL-AUDIT-LOGGING]
+- ref: identity-and-tokens
+  title: Identity and Tokens
+  state: covered
+  threats: [T-CRED-THEFT]
+  mitigations: [CTRL-TOKEN-PROTECTION, CTRL-PRIVILEGE-CONTROL, CTRL-DELEGATED-AUTHORIZATION]
+- ref: human-approval-and-classifiers
+  title: Human Approval and Classifiers
+  state: covered
+  threats: [T-TOOL-ABUSE]
+  mitigations: [CTRL-HACT-CRITICAL, CTRL-RUNTIME-RENDERED-APPROVAL, CTRL-VERSION-BOUND-APPROVAL]
+- ref: testing
+  title: Testing
+  state: covered
+  threats: [T-TOOL-ABUSE, T-SOURCE-POISON]
+  mitigations: [CTRL-TOOL-RESULT-VALIDATION, CTRL-TOOL-VERIFICATION]
+  outside: External evaluation frameworks have their own acceptance criteria and setup.
+- ref: frameworks
+  title: Frameworks
+  state: out_of_scope
+  note: Framework links describe independent implementations. Review them as interoperability candidates for the deployment.
