@@ -4,11 +4,11 @@
 
 ## Установка с GitHub Releases
 
-Для установки из [выпуска 0.4.0](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.4.0) используйте команды ниже. Для другой опубликованной версии поменяйте `version`. Для [локальных MCP-стендов](../README.md#quickstart), включая переключение PostgreSQL, соберите `ow-stand` и `ow-fixture` из тега `openwitness-v0.4.0`.
+Для установки из [выпуска 0.5.0](https://github.com/shvma/openwitness/releases/tag/openwitness-v0.5.0) используйте команды ниже. Для другой опубликованной версии поменяйте `version`. Для [локальных MCP-стендов](../README.md#quickstart), включая переключение PostgreSQL, соберите `ow-stand` и `ow-fixture` из тега `openwitness-v0.5.0`.
 
 ```bash
 repo=shvma/openwitness
-version=0.4.0
+version=0.5.0
 tag="openwitness-v$version"
 work="$(mktemp -d)"
 
@@ -28,6 +28,28 @@ python3 "$work/install.py" --repository "$repo" --version "$version"
 Установщик выбирает платформенный архив и повторяет обе проверки для него. Он проверяет версию бинарника и переключает обе команды на проверенный набор одной заменой ссылки. По умолчанию команды устанавливаются в `~/.local/bin`. Для `--prefix /path` используйте каталог с записью только для вашей учётной записи и доверенных администраторов. Существующий файл в этом каталоге сохраняется, если он не принадлежит установщику.
 
 Архив содержит текст лицензии и уведомления о зависимостях. `SHA256SUMS` удобен для переноса и сверки, а происхождение выпуска устанавливают неизменяемый релиз и аттестация конкретного workflow и тега. [Проверка неизменяемого релиза](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/secure-your-dependencies/verify-release-integrity) · [Проверка аттестации](https://cli.github.com/manual/gh_attestation_verify)
+
+## Установка OpenWitness Assess
+
+Архив исходников содержит загрузчик Assess, расширение Keel и примеры оценок. Для запуска нужны Git, uv и Python 3.11 или новее. Используйте `repo`, `version`, `tag` и `work` из предыдущего примера.
+
+```bash
+source_archive="openwitness-source-$version.tar.gz"
+gh release download "$tag" --repo "$repo" --pattern "$source_archive" --dir "$work" &&
+gh release verify-asset "$tag" "$work/$source_archive" --repo "$repo" &&
+gh attestation verify "$work/$source_archive" --repo "$repo" \
+  --hostname github.com \
+  --signer-workflow "$repo/.github/workflows/openwitness-release.yml" \
+  --predicate-type https://slsa.dev/provenance/v1 \
+  --source-ref "refs/tags/$tag" --deny-self-hosted-runners &&
+mkdir "$work/assess-source" &&
+tar -xzf "$work/$source_archive" -C "$work/assess-source" &&
+cd "$work/assess-source" &&
+python3 scripts/openwitness-assess.py setup --demo &&
+python3 scripts/openwitness-assess.py check
+```
+
+Для пересчёта исторического допуска укажите путь к проверенному выпуску `openwitness`. [Руководство Assess](keel.md)
 
 ## Установка Python SDK из выпуска
 
@@ -79,8 +101,8 @@ gh attestation verify "oci://$image_ref" --repo "$repo" \
 Если архив и установщик уже получены в доверенной среде, сохраните SHA-256 архива из проверенного источника и передайте его явно.
 
 ```bash
-python3 scripts/install.py --version 0.4.0 \
-  --archive /path/openwitness-v0.4.0-aarch64-apple-darwin.tar.gz \
+python3 scripts/install.py --version 0.5.0 \
+  --archive /path/openwitness-v0.5.0-aarch64-apple-darwin.tar.gz \
   --sha256 "$approved_archive_sha256" \
   --prefix "$HOME/.local"
 ```
@@ -91,7 +113,7 @@ python3 scripts/install.py --version 0.4.0 \
 
 1. Подготовьте отдельный публичный репозиторий с проверенным экспортом OpenWitness. Рабочая область Cargo находится в корне рядом с `.github/workflows/openwitness-release.yml`.
 2. Включите неизменяемые релизы и приватные отчёты об уязвимостях. Создайте окружение `openwitness-public-release` с подтверждением сопровождающего и ограничением на точный тег выпуска. Установите `OPENWITNESS_PUBLIC_RELEASE=true` на время сборки кандидата и верните `false` после завершения релизного workflow.
-3. На проверенном коммите создайте тег `openwitness-vMAJOR.MINOR.PATCH`. Версия должна совпасть с Cargo workspace, SDK и Helm chart. Workflow проверяет и собирает четыре нативных архива, wheel, chart и OCI-образ сервиса допуска для `linux/amd64` и `linux/arm64`.
+3. На проверенном коммите создайте тег `openwitness-vMAJOR.MINOR.PATCH`. Версия должна совпасть с Cargo workspace, SDK и Helm chart. Workflow проверяет и собирает четыре нативных архива, wheel, chart, архив исходников Assess и OCI-образ сервиса допуска для `linux/amd64` и `linux/arm64`.
 4. После появления черновика проверьте список вложений и доступ к OCI-пакету по digest из `openwitness-gate-image.txt`. При первом выпуске настройте публичную видимость пакета GHCR. Опубликуйте черновик после проверки загрузки пакета без учётных данных. [Настройка неизменяемых релизов](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository/enabling-immutable-releases) · [Container registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
 
 Упаковывайте выпуск на целевой платформе. Упаковщик сверяет формат и архитектуру обоих бинарников и запускает их с `--version` перед созданием архива. Пример для Apple Silicon.

@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, sync::LazyLock};
+use std::{borrow::Cow, collections::BTreeSet, sync::LazyLock};
 
 use anyhow::{Result, bail, ensure};
 use regex::{Regex, RegexSet};
@@ -64,7 +64,7 @@ enum Mode {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct SensitiveData {
+pub struct SensitiveData {
     mode: Mode,
     detectors: Vec<Detector>,
 }
@@ -77,7 +77,8 @@ impl SensitiveData {
         Self::deserialize(deserializer).map(Some)
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    /// Validate the operator's selection of built-in detectors.
+    pub fn validate(&self) -> Result<()> {
         let unique: BTreeSet<_> = self.detectors.iter().collect();
         ensure!(
             !unique.is_empty() && unique.len() == self.detectors.len(),
@@ -86,17 +87,21 @@ impl SensitiveData {
         Ok(())
     }
 
+    /// Apply the configured policy to a complete, bounded text value.
+    pub fn filter_text<'a>(&self, text: &'a str) -> Result<Cow<'a, str>> {
+        ensure!(text.len() <= MAX_FIELD_BYTES, SensitiveWithheld);
+        if self.detectors.iter().any(|detector| detector.matches(text)) {
+            return match self.mode {
+                Mode::Redact => Ok(Cow::Borrowed(REDACTED)),
+                Mode::Block => bail!(SensitiveWithheld),
+            };
+        }
+        Ok(Cow::Borrowed(text))
+    }
+
     pub(super) fn filter(&self, value: &Value) -> Result<Value> {
         match value {
-            Value::String(text) => {
-                ensure!(text.len() <= MAX_FIELD_BYTES, SensitiveWithheld);
-                if self.detectors.iter().any(|detector| detector.matches(text)) {
-                    return match self.mode {
-                        Mode::Redact => Ok(Value::String(REDACTED.to_owned())),
-                        Mode::Block => bail!(SensitiveWithheld),
-                    };
-                }
-            }
+            Value::String(text) => return Ok(Value::String(self.filter_text(text)?.into_owned())),
             Value::Number(number) => {
                 ensure!(
                     !self

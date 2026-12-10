@@ -22,6 +22,8 @@ mod mcp_http;
 mod oci_cli;
 mod provenance_cli;
 mod replay_cli;
+mod skill_trust_cli;
+mod terminal;
 
 #[derive(Parser)]
 #[command(
@@ -63,6 +65,13 @@ enum Operation {
     },
     /// Connect a local stdio harness to a loopback MCP 2026-07-28 HTTP service.
     McpHttp(mcp_http::Args),
+    /// Check terminal output from an explicitly launched command before publication.
+    Terminal(terminal::Args),
+    /// Verify or stage the exact approved contents of an agent skill.
+    SkillTrust {
+        #[command(subcommand)]
+        operation: skill_trust_cli::Operation,
+    },
     /// Evaluate captured observations against a contract.
     Verify {
         #[arg(long)]
@@ -305,6 +314,8 @@ fn run(command: Operation) -> Result<u8> {
         Operation::IncidentBundle { operation } => incident_bundle_cli::run(operation),
         Operation::Replay { command } => replay_cli::run(command),
         Operation::McpHttp(args) => mcp_http::run(args),
+        Operation::Terminal(args) => terminal::run(args),
+        Operation::SkillTrust { operation } => skill_trust_cli::run(operation),
         Operation::Verify {
             contract,
             observations,

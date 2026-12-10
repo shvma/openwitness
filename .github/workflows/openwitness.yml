@@ -65,6 +65,16 @@ jobs:
           /usr/bin/python3.12 -B tests/keel/smoke.py --python /usr/bin/python3.12
           /usr/bin/python3.12 -B tests/keel/replay.py --python /usr/bin/python3.12 \
             --demo-output "${RUNNER_TEMP}/ow-demo" --openwitness "$PWD/target/debug/openwitness"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Verify the local LLM gateway with Keycloak
+        working-directory: deploy/llm-gateway
+        run: |
+          npm ci --ignore-scripts
+          docker pull quay.io/keycloak/keycloak@sha256:3617b09bb4b7510a8d8d9b9fc5707399e2d70688dbcc2f8fb013a144829be1b9
+          npm test
       - name: Validate the Helm chart
         run: |
           cd "${RUNNER_TEMP}"
