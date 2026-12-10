@@ -5,7 +5,7 @@ The client asks a trusted OpenWitness gate whether a particular artifact is allo
 Download and verify the `openwitness-sdk` wheel from GitHub Releases. Building a wheel from a source checkout requires Python 3.10 or later. [Release verification](../../docs/install.md#установка-python-sdk-из-выпуска)
 
 ```sh
-python3 -m pip install --no-deps ./openwitness_sdk-0.5.0-py3-none-any.whl
+python3 -m pip install --no-deps ./openwitness_sdk-0.5.1-py3-none-any.whl
 ```
 
 Start the CLI gate with an operator-owned catalog, or use `kubectl port-forward` to reach a cluster deployment through a local port. The artifact digest and approved catalog revision come from deployment configuration controlled by the relying party.

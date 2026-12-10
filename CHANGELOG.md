@@ -5,7 +5,7 @@ This file records changes that affect OpenWitness users and operators. Versions 
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-10
+## [0.5.1] - 2026-12-10
 
 OpenWitness Assess brings threat modeling and signed evidence into one local assessment workflow.
 
