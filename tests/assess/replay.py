@@ -14,7 +14,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 KEEL = ROOT / "scripts/openwitness-assess.py"
-EXTENSION_TESTS = ROOT / "integrations/keel/extension/tests"
+EXTENSION_TESTS = ROOT / "integrations/assess/extension/tests"
 STATUSES = ("allow", "review", "deny")
 REPORT_ARGS = ("--system-id", "openwitness", "--date", "2026-12-10")
 
@@ -83,7 +83,7 @@ def check(args, directory):
     archive = directory / "archive"
     binary = args.openwitness.absolute()
     index = create_archive(binary, args.demo_output / "lifecycle", archive)
-    env = dict(os.environ, OPENWITNESS_BIN=str(binary), OPENWITNESS_KEEL_ARCHIVE=str(index))
+    env = dict(os.environ, OPENWITNESS_BIN=str(binary), OPENWITNESS_ASSESS_ARCHIVE=str(index))
     prefix = (*launcher, "run", "--workspace", workspace, "--", "openwitness-evidence")
     report = workspace / "reports/openwitness/2026-12-10.yaml"
 
@@ -111,7 +111,9 @@ def check(args, directory):
     evidence("attach", "allow", expected=2)
     assert before == report.read_bytes()
     assert "Checked 1 report(s)." in command(*launcher, "check", "--workspace", workspace, env=env)
-    test_env = dict(env, OPENWITNESS_KEEL_TEST_FIXTURE_ROOT=str(args.demo_output.absolute()))
+    test_env = dict(os.environ, OPENWITNESS_BIN=str(binary),
+                    OPENWITNESS_KEEL_TEST_FIXTURE_ROOT=str(args.demo_output.absolute()))
+    test_env.pop("OPENWITNESS_ASSESS_ARCHIVE", None)
     command(
         workspace / "engine/.venv/bin/python", "-B", "-m", "unittest", "discover",
         "-s", EXTENSION_TESTS, env=test_env,

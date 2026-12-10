@@ -1,0 +1,12 @@
+OpenWitness
+
+OpenWitness Assess uses a pinned upstream assessment engine, threat catalog,
+and methodology. Based on Keel (https://github.com/roselis-lab/keel).
+Copyright 2026 Aleksandr Goncharov. Licensed under Apache-2.0.
+The installed engine retains its upstream LICENSE and NOTICE.
+
+OpenWitness adapts the editor presentation and adds its own signed evidence
+integration, workspace launcher, demo assessment and coverage map.
+
+The upstream engine bundles the "humanizer" skill,
+Copyright (c) Siqi Chen, licensed under the MIT License.

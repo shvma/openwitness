@@ -31,7 +31,7 @@ python3 "$work/install.py" --repository "$repo" --version "$version"
 
 ## Установка OpenWitness Assess
 
-Архив исходников содержит загрузчик Assess, расширение Keel и примеры оценок. Для запуска нужны Git, uv и Python 3.11 или новее. Используйте `repo`, `version`, `tag` и `work` из предыдущего примера.
+Архив исходников содержит загрузчик Assess, расширение для работы со свидетельствами и примеры оценок. Для запуска нужны Git, uv и Python 3.11 или новее. Используйте `repo`, `version`, `tag` и `work` из предыдущего примера.
 
 ```bash
 source_archive="openwitness-source-$version.tar.gz"
@@ -49,7 +49,7 @@ python3 scripts/openwitness-assess.py setup --demo &&
 python3 scripts/openwitness-assess.py check
 ```
 
-Для пересчёта исторического допуска укажите путь к проверенному выпуску `openwitness`. [Руководство Assess](keel.md)
+Для пересчёта исторического допуска укажите путь к проверенному выпуску `openwitness`. [Руководство Assess](assess.md)
 
 ## Установка Python SDK из выпуска
 

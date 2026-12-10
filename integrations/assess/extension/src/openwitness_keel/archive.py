@@ -134,10 +134,10 @@ def finding_counts(report):
 
 
 def archive():
-    setting = os.environ.get("OPENWITNESS_KEEL_ARCHIVE", "")
+    setting = os.environ.get("OPENWITNESS_ASSESS_ARCHIVE", os.environ.get("OPENWITNESS_KEEL_ARCHIVE", ""))
     path = Path(setting)
     if not path.is_absolute():
-        raise Refused("set OPENWITNESS_KEEL_ARCHIVE to the approved absolute archive manifest path")
+        raise Refused("set OPENWITNESS_ASSESS_ARCHIVE to the approved absolute archive manifest path")
     invalid = "invalid OpenWitness archive manifest"
     document = decode_json(read_file(path, MAX_INDEX_BYTES, invalid), invalid)
     if not exact_fields(document, {"schema", "references"}) or document["schema"] != ARCHIVE_SCHEMA:

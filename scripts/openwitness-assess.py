@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenWitness Assess uses the pinned Keel engine to model and validate agent risks."""
+"""Model and validate agent risks in a private OpenWitness Assess workspace."""
 
 import argparse
 import json
@@ -14,10 +14,12 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = "https://github.com/roselis-lab/keel.git"
 REVISION = "525d6d6aee2aef106b393caea2a1f1c75f6e7488"
-INTEGRATION = ROOT / "integrations/keel"
-PATCH = ROOT / "examples/keel/openwitness-0.4.0.patch"
+INTEGRATION = ROOT / "integrations/assess"
+PATCH = ROOT / "examples/assess/openwitness-0.4.0.patch"
 READY = {"schema": "openwitness.keel-workspace/v1", "keel_revision": REVISION}
-DEFAULT_WORKSPACE = ROOT / ".openwitness/keel"
+DEFAULT_WORKSPACE = ROOT / ".openwitness/assess"
+LEGACY_WORKSPACE = ROOT / ".openwitness/keel"
+BRAND = "OpenWitness Assess"
 GIT_LOCAL_ENV = (
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_CONFIG_COUNT",
     "GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_GRAFT_FILE", "GIT_IMPLICIT_WORK_TREE",
@@ -112,9 +114,12 @@ def environment(workspace):
         "PYTHONNOUSERSITE": "1",
         "MCP_HTTP_HOST": "127.0.0.1",
         "MCP_HTTP_ALLOW_REMOTE": "false",
+        "MCP_SERVER_NAME": BRAND,
         "ALLOWED_HOSTS": '["127.0.0.1","localhost"]',
         "REPO_URL": "",
     })
+    if "OPENWITNESS_ASSESS_ARCHIVE" in env:
+        env["OPENWITNESS_KEEL_ARCHIVE"] = env["OPENWITNESS_ASSESS_ARCHIVE"]
     return env
 
 
@@ -145,18 +150,18 @@ def verify_workspace(workspace):
         raise ValueError("use a workspace owned by your account and private to it (mode 0700)")
     with (workspace / "ready.json").open(encoding="utf-8") as file:
         if json.load(file) != READY:
-            raise ValueError("this workspace needs the pinned Keel version")
+            raise ValueError("this workspace needs the pinned assessment engine")
     engine = workspace / "engine"
     for directory in (engine, engine / ".git", engine / ".venv", workspace / "catalog", workspace / "reports"):
         if directory.is_symlink() or not directory.is_dir():
             raise ValueError(f"{directory.name} must be a directory inside the workspace")
     if git(engine, "rev-parse", "--verify", "HEAD", capture=True).strip() != REVISION:
-        raise ValueError("Keel checkout does not match the pinned commit")
+        raise ValueError("assessment engine checkout does not match the pinned commit")
     if git(engine, "status", "--porcelain", capture=True):
         raise ValueError("keep the engine checkout clean; edit workspace catalog and reports instead")
     for dotenv in (engine / ".env", workspace / ".env"):
         if dotenv.is_symlink() or dotenv.exists():
-            raise ValueError("configure the Keel process through its environment")
+            raise ValueError("configure the assessment process through its environment")
     verify_extension(workspace)
 
 
@@ -164,7 +169,7 @@ def setup(args, workspace):
     if shutil.which("uv") is None or shutil.which("git") is None:
         raise ValueError("setup requires Git and uv")
     if args.offline and not args.source:
-        raise ValueError("offline setup requires a local pinned Keel repository (--source)")
+        raise ValueError("offline setup requires a local repository with the pinned engine (--source)")
     source = str(args.source.expanduser().resolve(strict=True)) if args.source else UPSTREAM
     extension = INTEGRATION / "extension"
     workspace.parent.mkdir(parents=True, exist_ok=True)
@@ -177,7 +182,7 @@ def setup(args, workspace):
         git(engine, "fetch", "--quiet", "--no-tags", "--depth=1", "origin", REVISION)
         git(engine, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", REVISION)
         if git(engine, "rev-parse", "HEAD", capture=True).strip() != REVISION:
-            raise ValueError("Keel checkout does not match the pinned commit")
+            raise ValueError("assessment engine checkout does not match the pinned commit")
         if args.demo:
             git(engine, "apply", "--check", "--index", str(PATCH))
             git(engine, "apply", "--index", str(PATCH))
@@ -226,7 +231,7 @@ def setup(args, workspace):
     except BaseException:
         shutil.rmtree(workspace)
         raise
-    print(f"Keel workspace ready at {workspace}")
+    print(f"{BRAND} workspace ready at {workspace}")
 
 
 def exec_engine(workspace, command, arguments):
@@ -246,37 +251,44 @@ def valid_port(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
-    install = subcommands.add_parser("setup", help="install full Keel and prepare a private workspace")
+    install = subcommands.add_parser("setup", help="install the assessment engine and prepare a private workspace")
     install.add_argument("--source", type=Path, help="fetch the pinned commit from an existing local Git repository")
     install.add_argument("--demo", action="store_true", help="seed the OpenWitness demonstration cards and draft")
     install.add_argument("--offline", action="store_true", help="install Python dependencies from the uv cache")
     install.add_argument("--python", help="Python interpreter for uv")
-    run = subcommands.add_parser("run", help="run a native Keel command or MCP stdio")
-    ui = subcommands.add_parser("ui", help="serve the complete Keel UI and REST API on loopback")
+    run = subcommands.add_parser("run", help="run an assessment command or MCP stdio")
+    ui = subcommands.add_parser("ui", help="serve the report editor and REST API on loopback")
     check = subcommands.add_parser("check", help="validate the catalog and saved assessments")
     ui.add_argument("--port", type=valid_port, default=8420)
     for command in (install, run, ui, check):
-        command.add_argument("--workspace", type=Path, default=DEFAULT_WORKSPACE)
-    run.add_argument("keel_args", nargs=argparse.REMAINDER, help="native Keel arguments after --")
+        command.add_argument("--workspace", type=Path, help=f"workspace directory (default: {DEFAULT_WORKSPACE})")
+    run.add_argument("engine_args", nargs=argparse.REMAINDER, help="assessment engine arguments after --")
     args = parser.parse_args()
     try:
-        workspace = resolve_workspace(args.workspace)
+        path = args.workspace or DEFAULT_WORKSPACE
+        if args.workspace is None and args.command != "setup" and not path.exists() and LEGACY_WORKSPACE.exists():
+            path = LEGACY_WORKSPACE
+        workspace = resolve_workspace(path)
         if args.command == "setup":
             setup(args, workspace)
         elif args.command == "ui":
             exec_engine(workspace, "python", [
-                "-m", "uvicorn", "keel.main:app", "--host", "127.0.0.1", "--port", str(args.port),
+                str(ROOT / "scripts/assess_editor.py"), "--port", str(args.port),
             ])
         elif args.command == "check":
             verify_workspace(workspace)
             engine_run(workspace, "keel", "validate")
             engine_run(workspace, "python", "-c", REPORT_CHECK, str(workspace / "reports"))
         else:
-            arguments = args.keel_args
+            arguments = args.engine_args
             if arguments[:1] == ["--"]:
                 arguments = arguments[1:]
             if arguments and arguments[0] in ("up", "down"):
                 raise ValueError("use the workspace-scoped foreground UI command: scripts/openwitness-assess.py ui")
+            if arguments[:1] == ["site"] and not any(
+                item == "--title" or item.startswith("--title=") for item in arguments[1:]
+            ):
+                arguments += ["--title", BRAND]
             exec_engine(workspace, "keel", arguments)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(2, f"OpenWitness Assess: {error}\n")
